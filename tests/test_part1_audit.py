@@ -86,6 +86,14 @@ class PartOneAuditTests(unittest.TestCase):
                 with self.subTest(suffix=suffix, body=body):
                     result = scanner.scan_sources([scanner.SourceFile(f"curve.{suffix}", body)])
                     self.assertEqual(by_id(result)["classical_precompiles"]["status"], expected)
+        for body in ("path = 'C:\\' # BN254", "path = 'C:' # BN254"):
+            with self.subTest(suffix="toml", body=body):
+                result = scanner.scan_sources([scanner.SourceFile("curve.toml", body)])
+                self.assertEqual(by_id(result)["classical_precompiles"]["status"], "pass")
+
+    def test_python_single_quoted_strings_keep_backslash_escapes(self):
+        source = scanner.SourceFile("config.py", "value = 'BN254\\' # still a string'")
+        self.assertNotIn("BN254", scanner._code_view(source))
 
     def test_inventory_requires_crypto_evidence_and_basic_structure(self):
         root = Path(__file__).resolve().parents[1]
@@ -102,6 +110,9 @@ class PartOneAuditTests(unittest.TestCase):
             with self.subTest(version=version):
                 self.assertEqual(status(data), "pass")
                 self.assertEqual(status({**data, "version": True}), "unknown")
+                self.assertEqual(status({
+                    **data, "metadata": {**data.get("metadata", {}), "timestamp": "not-a-date"}
+                }), "unknown")
                 component, = data["components"]
                 self.assertEqual(status({**data, "components": [{**component, "version": []}]}), "unknown")
                 self.assertEqual(status({**data, "components": [{**component, "version": ""}]}), "pass")
@@ -120,6 +131,9 @@ class PartOneAuditTests(unittest.TestCase):
             with self.subTest(version=version):
                 self.assertEqual(status(data), "pass")
                 self.assertEqual(status({**data, "creationInfo": {}}), "unknown")
+                self.assertEqual(status({
+                    **data, "creationInfo": {**data["creationInfo"], "created": "whenever"}
+                }), "unknown")
                 self.assertEqual(status({**data, "packages": [{**package, "name": "parser"}]}), "unknown")
                 self.assertEqual(status({**data, "packages": [{**package, "downloadLocation": []}]}), "unknown")
                 self.assertEqual(status({**data, "packages": [{**package, "licenseDeclared": 12}]}), "unknown")

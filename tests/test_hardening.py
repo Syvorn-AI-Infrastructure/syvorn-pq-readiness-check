@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
-from syvorn_pq_check import cli
+from syvorn_pq_check import cli, scanner
 from syvorn_pq_check.scanner import SourceFile, render_text, scan_path, scan_sources
 
 ROOT = Path(__file__).parents[1]
@@ -92,7 +92,11 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(by_id(unknown)["timelock_24h"]["status"], "unknown")
         long = scan_sources([proxy, msig, SourceFile(
             "src/T.sol", "contract T { uint256 constant TIMELOCK = 2 days; }")])
-        self.assertEqual(by_id(long)["timelock_24h"]["status"], "pass")
+        self.assertEqual(by_id(long)["timelock_24h"]["status"], "unknown")
+        associated = scan_sources([proxy, msig, SourceFile(
+            "src/T.sol", "contract T { TimelockController controller; "
+            "uint256 constant TIMELOCK = 2 days; }")])
+        self.assertEqual(by_id(associated)["timelock_24h"]["status"], "pass")
 
     def test_placeholders_and_known_test_keys_ignored(self):
         report = scan_sources([
@@ -126,6 +130,25 @@ class HardeningTests(unittest.TestCase):
             self.assertFalse(report["scope"]["complete"])
             # Absence passes downgrade to unknown on an incomplete scan.
             self.assertEqual(by_id(report)["classic_signature"]["status"], "unknown")
+
+    def test_inode_identified_as_secret_is_not_read_after_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            benign = root / "README.md"
+            secret = root / "secret.json"
+            benign.write_text("ordinary documentation", encoding="utf-8")
+            secret.write_text("PRIVATE_KEY=0x" + "d" * 64, encoding="utf-8")
+            real_open_source = scanner._open_source
+
+            def replace_secret(path, result):
+                if path == benign:
+                    secret.replace(benign)
+                return real_open_source(path, result)
+
+            with patch.object(scanner, "_open_source", side_effect=replace_secret):
+                report = scan_path(root)
+            self.assertNotIn("d" * 64, json.dumps(report))
+            self.assertEqual(by_id(report)["raw_agent_key"]["status"], "unknown")
 
     def test_zip_traversal_duplicates_and_env(self):
         with tempfile.TemporaryDirectory() as tmp:

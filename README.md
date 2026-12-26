@@ -27,8 +27,9 @@ PYTHONPATH=src python3 -m syvorn_pq_check path/to/repo.zip --format sarif --outp
 PYTHONPATH=src python3 -m syvorn_pq_check path/to/repo --format cbom --output cbom.json
 ```
 
-Exit codes: `0` no failed check, `1` at least one failed check, `2` input
-error or unknown checks when `--fail-on-unknown` is set.
+Exit codes: `0` complete scan with no failed check, `1` at least one failed
+check, `2` input error, incomplete scan, or unknown checks when
+`--fail-on-unknown` is set.
 
 ## Checks in v0.2.3
 
@@ -40,7 +41,7 @@ error or unknown checks when `--fail-on-unknown` is set.
    (documentation-only multisig/timelock/verifier mentions are `unknown`, not pass)
 6. Declared upgrade timelock of at least 24 hours, only when an upgrade
    surface exists (no proxy = not applicable)
-7. Formal CycloneDX/SPDX inventory presence (structurally validated)
+7. Formal CycloneDX/SPDX inventory presence (basic structural checks)
 8. Declared post-quantum / crypto-agility plan
 9. Embedded instruction risk in repository text
 10. Raw-looking key material in versioned files (values redacted; `.env` not read)

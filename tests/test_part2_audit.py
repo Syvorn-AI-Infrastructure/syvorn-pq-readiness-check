@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from textwrap import dedent
@@ -14,6 +15,31 @@ from syvorn_pq_check import _fileio, cli
 
 
 class PartTwoAuditTests(unittest.TestCase):
+    def test_cli_incomplete_scan_returns_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "input.zip"
+            with zipfile.ZipFile(archive, "w") as output:
+                output.writestr("A.sol", "contract A {}")
+            with patch("syvorn_pq_check.scanner.MAX_ZIP_ENTRIES", 0):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main([str(archive), "--format", "json"]), 2)
+
+    def test_cli_does_not_leave_empty_output_if_target_disappears(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
+            target, output = Path(tmp) / "target.sol", Path(tmp) / "results.sarif"
+            target.write_text("contract A {}", encoding="utf-8")
+
+            def scan_then_remove(path):
+                report = cli.scan_path(path)
+                path.unlink()
+                return report
+
+            with patch.object(cli, "scan_path", side_effect=scan_then_remove):
+                self.assertEqual(cli.main([
+                    str(target), "--format", "sarif", "--output", str(output)
+                ]), 2)
+            self.assertFalse(output.exists())
+
     def test_cli_errors_before_scanning_when_secure_access_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

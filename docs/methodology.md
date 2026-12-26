@@ -12,14 +12,14 @@ report scope declares the scan incomplete.
 
 ## Evidence
 
-Each non-trivial verdict carries `path:line` evidence and a short redacted
-excerpt. Absence verdicts state the scanned scope. Production-dependency
-checks scan production code with comments and string literals blanked, and
-exclude tests/mocks, so documentation about removing `ecrecover` is not
 <!-- coderabbit-ai-generated:v1 -->
 
 <!-- coderabbit-ai-generated-section:v1:87afc7e089499cc43c01eadfa85fe19375c1c557ba8d7df3331bd7b894c72a72 -->
 
+Each non-trivial verdict carries `path:line` evidence and a short redacted
+excerpt. Absence verdicts state the scanned scope. Production-dependency
+checks scan production code with comments and string literals blanked, and
+exclude tests/mocks, so documentation about removing `ecrecover` is not
 itself a dependency. Timelock checks use declared delays associated
 with a timelock by code and naming conventions. A relevant delay under
 24 hours fails when it is the only verified outcome; unresolved or

@@ -1,6 +1,7 @@
 import importlib.util
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -43,11 +44,32 @@ class ReauditTests(unittest.TestCase):
             "contract T is TimelockController { uint minDelay = 2 days; "
             "TimelockController t = new TimelockController(config.offset(), p, e, a); }": "unknown",
             "contract T is TimelockController { uint minDelay = 2 days; } contract U is TimelockController { uint executionDelay = config.delay(); }": "unknown",
+            "contract T is TimelockController(2 days, new address[](0), new address[](0), msg.sender) {}": "pass",
+            "contract T is TimelockController(config.delay(), new address[](0), new address[](0), msg.sender) {}": "unknown",
+            "contract Other { uint UPGRADE_TIMELOCK_DELAY = 2 days; }": "unknown",
+            "contract Other { uint TIMELOCK = 2 days; }": "unknown",
+            "contract T { TimelockController controller; uint UPGRADE_TIMELOCK_DELAY = 2 days; }": "pass",
+            "contract T { TimelockController\ncontroller; uint minDelay = 2 days; }": "pass",
+            "contract T { TimelockController controller; uint minDelay = 999999999999999 days; }": "unknown",
+            "contract T { TimelockController controller; uint WAIT = 2 days; uint minDelay = WAIT; "
+            "function reset() external { WAIT = 0; minDelay = WAIT; } }": "unknown",
         }
         for code, expected in cases.items():
             with self.subTest(code=code):
                 sources = [SourceFile("P.sol", "contract P is UUPSUpgradeable {}"), SourceFile("T.sol", code)]
                 self.assertEqual(by_id(scan_sources(sources))["timelock_24h"]["status"], expected)
+
+    def test_timelock_declaration_search_is_bounded_for_repeated_tokens(self):
+        proxy = SourceFile("P.sol", "contract P is UUPSUpgradeable {}")
+        for body in (
+            "TimelockController x " * 3000,
+            "\n".join("TimelockController x " for _ in range(3000)),
+        ):
+            source = SourceFile("T.sol", f"contract T {{\n{body}\n}}")
+            started = time.monotonic()
+            report = scan_sources([proxy, source])
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(by_id(report)["timelock_24h"]["status"], "unknown")
 
     def test_pq_plan_requires_forward_intent(self):
         cases = {
@@ -56,6 +78,8 @@ class ReauditTests(unittest.TestCase):
             "We decided against the ML-KEM migration": "unknown",
             "We opted against the roadmap for ML-KEM.": "unknown",
             "We are migrating to post-quantum cryptography next quarter": "pass",
+            "We rejected ML-KEM. We are migrating to post-quantum cryptography next quarter.": "pass",
+            "We rejected ML-KEM.\nWe are migrating to post-quantum cryptography next quarter.": "pass",
             "We are not migrating to post-quantum cryptography next quarter": "unknown",
             "We evaluated ML-KEM and rejected it.": "unknown",
             "Rejected proposal: evaluate ML-KEM.": "unknown",

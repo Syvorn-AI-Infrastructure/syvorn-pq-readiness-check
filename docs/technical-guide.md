@@ -61,8 +61,9 @@ syvorn-pq-check path/to/repo --format cbom --output cbom.json
 syvorn-pq-check path/to/repo --fail-on-unknown
 ```
 
-Exit codes: `0` no failed check; `1` at least one failed check; `2` input
-error, or unknown checks when `--fail-on-unknown` is set.
+Exit codes: `0` complete scan with no failed check; `1` at least one failed
+check; `2` input error, incomplete scan, or unknown checks when
+`--fail-on-unknown` is set.
 
 ## Outputs
 
@@ -141,7 +142,7 @@ is not an audit seal.
 5. Proxy upgrade control with a multisig signal in production code
 6. Declared upgrade timelock of at least 24 hours, only when an upgrade
    surface exists (no proxy = not applicable)
-7. Formal CycloneDX/SPDX inventory presence (structurally validated)
+7. Formal CycloneDX/SPDX inventory presence (basic structural checks)
 8. Declared post-quantum / crypto-agility plan
 9. Embedded instruction risk in repository text
 10. Raw-looking key material in versioned files (redacted; `.env` not read)

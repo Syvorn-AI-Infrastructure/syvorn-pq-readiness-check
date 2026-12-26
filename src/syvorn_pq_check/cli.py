@@ -13,6 +13,7 @@ from .scanner import VERSION, render_text, scan_path, to_cbom, to_sarif
 
 
 def _write_output(out: Path, target: Path, target_before: os.stat_result, payload: str) -> None:
+    target_stat = target.stat()
     with open_parent(out) as parent:
         try:
             before = os.stat(out.name, dir_fd=parent, follow_symlinks=False)
@@ -28,20 +29,30 @@ def _write_output(out: Path, target: Path, target_before: os.stat_result, payloa
             flags |= os.O_CREAT | os.O_EXCL
         fd = os.open(out.name, flags, 0o666, dir_fd=parent)
         try:
-            target_stat = target.stat()
-            with open_parent(out) as current_parent:
-                current = os.stat(out.name, dir_fd=current_parent, follow_symlinks=False)
-                opened = os.fstat(fd)
-                if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
-                        or not same_file(opened, current)
-                        or not same_file(os.fstat(parent), os.fstat(current_parent))
-                        or (before is not None and not same_file(opened, before))):
-                    raise OSError("output changed while opening")
-                if same_file(opened, target_before) or same_file(opened, target_stat):
-                    raise OSError("refusing to overwrite the scanned target")
-                os.ftruncate(fd, 0)
-            with open(fd, "w", encoding="utf-8", closefd=False) as handle:
-                handle.write(payload + "\n")
+            try:
+                with open_parent(out) as current_parent:
+                    current = os.stat(out.name, dir_fd=current_parent, follow_symlinks=False)
+                    opened = os.fstat(fd)
+                    if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                            or not same_file(opened, current)
+                            or not same_file(os.fstat(parent), os.fstat(current_parent))
+                            or (before is not None and not same_file(opened, before))):
+                        raise OSError("output changed while opening")
+                    if same_file(opened, target_before) or same_file(opened, target_stat):
+                        raise OSError("refusing to overwrite the scanned target")
+                    os.ftruncate(fd, 0)
+                with open(fd, "w", encoding="utf-8", closefd=False) as handle:
+                    handle.write(payload + "\n")
+            except BaseException:
+                if before is None:
+                    try:
+                        current = os.stat(out.name, dir_fd=parent, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        if same_file(os.fstat(fd), current):
+                            os.unlink(out.name, dir_fd=parent)
+                raise
         finally:
             os.close(fd)
 
@@ -84,6 +95,8 @@ def main(argv=None) -> int:
         return 2
     if report["summary"]["failed"]:
         return 1
+    if not report["scope"]["complete"]:
+        return 2
     if args.fail_on_unknown and report["summary"]["unknown"]:
         return 2
     return 0

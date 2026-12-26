@@ -14,6 +14,7 @@ import zipfile
 from bisect import bisect_right
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Iterable
@@ -255,6 +256,17 @@ def _note_non_text(result: LoadResult, name: str) -> None:
         result.unsupported_files += 1
 
 
+def _record_secret_inode(path: Path, secret_inodes: set[tuple[int, int]]) -> None:
+    if not SECRET_NAME_RE.search(path.name):
+        return
+    try:
+        metadata = path.stat(follow_symlinks=False)
+    except OSError:
+        return
+    if stat.S_ISREG(metadata.st_mode):
+        secret_inodes.add((metadata.st_dev, metadata.st_ino))
+
+
 def _skip_reason(name: str) -> str:
     lower = PurePosixPath(name.replace("\\", "/")).name.lower()
     if lower in _LOCKFILE_NAMES:
@@ -372,6 +384,7 @@ def _load_dir(target: Path, result: LoadResult) -> None:
     stack = [target.resolve()]
     pending: list[Path] = []
     seen_resolved: set[Path] = set()
+    secret_inodes: set[tuple[int, int]] = set()
     entries_seen = 0
     root_resolved = stack[0]
     while stack:
@@ -419,6 +432,7 @@ def _load_dir(target: Path, result: LoadResult) -> None:
                         and not any(part in SKIP_DIRS for part in resolved_parts):
                     path = resolved
                 else:
+                    _record_secret_inode(resolved, secret_inodes)
                     if _is_text_name(path.name) or path.suffix == "":
                         result.skip("symlink_not_followed")
                     continue
@@ -431,6 +445,7 @@ def _load_dir(target: Path, result: LoadResult) -> None:
             if not is_file:
                 continue
             if not _is_text_name(path.name):
+                _record_secret_inode(path, secret_inodes)
                 _note_non_text(result, path.name)
                 continue
             pending.append(path)
@@ -445,6 +460,10 @@ def _load_dir(target: Path, result: LoadResult) -> None:
                 if source is None:
                     continue
                 handle, size = source
+                opened = os.fstat(handle.fileno())
+                if (opened.st_dev, opened.st_ino) in secret_inodes:
+                    result.skip("secret_file_not_read")
+                    continue
                 if size > MAX_FILE_BYTES:
                     result.skip(_skip_reason(path.name))
                     continue
@@ -520,7 +539,8 @@ def load_sources(target: Path) -> list[SourceFile]:
 
 
 def _blank_comments_strings(text: str, hash_comments: bool, blank_strings: bool = True,
-                            preserve_quotes: bool = False) -> str:
+                            preserve_quotes: bool = False,
+                            single_quote_escapes: bool = True) -> str:
     """Linear-time blanking of comments/strings, preserving newlines.
 
     The previous regex blanker backtracked quadratically on repeated
@@ -560,7 +580,7 @@ def _blank_comments_strings(text: str, hash_comments: bool, blank_strings: bool 
             j = i + 1
             while j < n:
                 cj = text[j]
-                if cj == "\\":
+                if cj == "\\" and (quote != "'" or single_quote_escapes):
                     j += 2
                     continue
                 if cj == quote:
@@ -600,7 +620,8 @@ def _comment_view(source: SourceFile) -> str:
     as a verifier/multisig/timelock surface, comment mentions do not."""
     if source.lower.endswith((".json", ".toml", ".yaml", ".yml")):
         return _blank_comments_strings(source.text, not source.lower.endswith(".json"),
-                                       blank_strings=False, preserve_quotes=True)
+                                       blank_strings=False, preserve_quotes=True,
+                                       single_quote_escapes=not source.lower.endswith(".toml"))
     if source._comment_cache is not None:
         return source._comment_cache
     hash_comments = source.lower.endswith((".py", ".sh", ".toml", ".yaml", ".yml"))
@@ -649,12 +670,15 @@ def find(sources: Iterable[SourceFile], pattern: str, *, flags: int = re.IGNOREC
         matched = False
         for number, line in enumerate(view.splitlines(), 1):
             probe = _fold(line[:20_000]) if fold else line[:20_000]
-            if regex.search(probe) and not (exclude_re and exclude_re.search(probe)):
+            for match in regex.finditer(probe):
+                if exclude_re and exclude_re.search(_sentence_at(probe, match.start(), match.end())):
+                    continue
                 matched = True
                 excerpt = original[number - 1] if number - 1 < len(original) else line
                 found.append(Evidence(source.path, number, _redact(excerpt)))
                 if len(found) >= limit:
                     return found
+                break
         if not matched:
             # Single-line ABI/minified files: pattern may sit past the
             # per-line probe cap. Fall back to whole-view offsets.
@@ -673,7 +697,7 @@ def find(sources: Iterable[SourceFile], pattern: str, *, flags: int = re.IGNOREC
                 haystack = view
             for match in regex.finditer(haystack):
                 if exclude_re and exclude_re.search(
-                        haystack[max(0, match.start() - 200):match.end() + 200]):
+                        _sentence_at(haystack, match.start(), match.end())):
                     continue
                 number = 1 + (bisect_right(line_breaks, match.start()) if fold
                               else haystack.count("\n", 0, match.start()))
@@ -683,6 +707,13 @@ def find(sources: Iterable[SourceFile], pattern: str, *, flags: int = re.IGNOREC
             if len(found) >= limit:
                 return found
     return found
+
+
+def _sentence_at(text: str, start: int, end: int) -> str:
+    left = max(text.rfind(".", 0, start), text.rfind("!", 0, start), text.rfind("?", 0, start))
+    right_candidates = (text.find(".", end), text.find("!", end), text.find("?", end))
+    right = min((position for position in right_candidates if position >= 0), default=len(text))
+    return text[left + 1:right]
 
 
 def _check(check_id: str, title: str, status: str, summary: str,
@@ -713,11 +744,17 @@ _DELAY_NAME = re.compile(
     r"(?:upgrade_)?timelock(?:_?delay)?|(?:min_?|execution_?)?delay", re.I,
 )
 _ASSIGNMENT = re.compile(r"\b([A-Za-z_]\w*)[ \t]*[:=](?!=)([^;{}\n]*)")
+_CONSTANT_DECLARATION = re.compile(
+    r"\bu?int\d*\s+(?:(?:public|private|internal|external|constant|immutable)\s+)*"
+    r"constant\s+([A-Za-z_]\w*)\b",
+    re.I,
+)
 _DELAY_VALUE = re.compile(
-    r"(\d[\d_]*)(?:\s*(seconds?|minutes?|hours?|days?|weeks?|[smhdw])"
-    r"|\s*\*\s*(\d[\d_]*)(?:\s*\*\s*(\d[\d_]*))?)?", re.I,
+    r"(\d[\d_]{0,35})(?:\s*(seconds?|minutes?|hours?|days?|weeks?|[smhdw])"
+    r"|\s*\*\s*(\d[\d_]{0,35})(?:\s*\*\s*(\d[\d_]{0,35}))?)?", re.I,
 )
 _SHORT_DELAY_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+_MAX_DELAY_SECONDS = 1_000_000_000_000
 
 
 def _delay_value(expression: str) -> int | None:
@@ -730,14 +767,14 @@ def _delay_value(expression: str) -> int | None:
         return None
     if unit:
         unit = unit.lower()
-        return value * (_SHORT_DELAY_UNITS if len(unit) == 1 else _DELAY_UNITS)[unit]
-    if factors[0]:
+        value *= (_SHORT_DELAY_UNITS if len(unit) == 1 else _DELAY_UNITS)[unit]
+    elif factors[0]:
         for factor in filter(None, factors):
             multiplier = _safe_int(factor)
             if multiplier is None:
                 return None
             value *= multiplier
-    return value
+    return value if value <= _MAX_DELAY_SECONDS else None
 
 
 _SOLIDITY_SCOPE = re.compile(
@@ -748,7 +785,9 @@ _NON_UPGRADE_DELAY = re.compile(
 )
 _SCOPED_TIMELOCK = re.compile(r"(?:upgrade_?)?timelock(?:controller)?", re.I)
 _CONTROLLER_TYPE = re.compile(
-    r"\bTimelockController\s+[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*\s*[=;]",
+    r"\bTimelockController[ \t\r\n]+"
+    r"(?:(?:public|private|internal|constant|immutable|storage|memory|calldata|payable)[ \t\r\n]+){0,4}"
+    r"[A-Za-z_]\w*[ \t\r\n]*(?:=|;)",
 )
 _CONTROLLER_BASE = re.compile(r"\bis\b[^{}]*\bTimelockController\b")
 _DELAY_DECLARATION = re.compile(
@@ -821,14 +860,31 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
                 normalized = name.lower().replace("_", "")
                 if normalized == "delay":
                     return named_timelock
+                if normalized in {
+                    "timelock", "upgradetimelock", "timelockdelay", "upgradetimelockdelay",
+                }:
+                    return named_timelock or has_controller
                 if normalized in {"mindelay", "executiondelay"}:
                     return named_timelock or has_controller
                 return True
 
             assignments: dict[str, set[int | None]] = {}
+            assignment_counts: dict[str, int] = {}
+            constants: set[str] = set()
             delayed_names: set[str] = set()
             declared: set[str] = set()
             candidates: list[tuple[str, int, str]] = []
+            header_line = bisect_right(newlines, start - 1) + 1
+            header_excerpt = (
+                source.lines[header_line - 1] if header_line - 1 < len(source.lines) else header
+            )
+            for constructor in _TIMELOCK_CONSTRUCTION.finditer(header):
+                tail = re.split(r"[;{}]", header[constructor.end():], maxsplit=1)[0]
+                first, separator, _ = tail.partition(",")
+                if separator:
+                    candidates.append((first, header_line, header_excerpt))
+                elif constructor[1] or ")" not in first:
+                    uncertain = True
             depth = 0
             for number, line in enumerate(body.splitlines(), bisect_right(newlines, start - 1) + 1):
                 if len(line) > 20_000:
@@ -843,12 +899,14 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
                         depth -= 1
                     else:
                         for name, expression in _ASSIGNMENT.findall(segment):
+                            assignment_counts[name] = assignment_counts.get(name, 0) + 1
                             if depth == 0:
                                 assignments.setdefault(name, set()).add(_delay_value(expression))
                             if is_delay(name) and (depth == 0 or name in declared or name in delayed_names):
                                 delayed_names.add(name)
                                 candidates.append((expression, number, line))
                         if depth == 0:
+                            constants.update(_CONSTANT_DECLARATION.findall(segment))
                             declared.update(name for name in _DELAY_DECLARATION.findall(segment)
                                             if is_delay(name))
                 for constructor in _TIMELOCK_CONSTRUCTION.finditer(line):
@@ -864,8 +922,10 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
             for expression, number, line in candidates:
                 value = _delay_value(expression)
                 if value is None:
-                    values = assignments.get(expression.strip(), set())
-                    if len(values) != 1 or None in values:
+                    name = expression.strip()
+                    values = assignments.get(name, set())
+                    reassigned = assignment_counts.get(name, 0) > 1 and name not in constants
+                    if reassigned or len(values) != 1 or None in values:
                         uncertain = True
                         continue
                     value = next(iter(values))
@@ -946,10 +1006,24 @@ def _cdx_components_supported(components: list, spec_version: str) -> bool:
 
 
 def _cdx_metadata_supported(metadata, spec_version: str) -> bool:
-    return isinstance(metadata, dict) and (
-        "component" not in metadata
-        or _cdx_components_supported([metadata["component"]], spec_version)
+    return (
+        isinstance(metadata, dict)
+        and ("timestamp" not in metadata or _valid_timestamp(metadata["timestamp"]))
+        and ("component" not in metadata
+             or _cdx_components_supported([metadata["component"]], spec_version))
     )
+
+
+def _valid_timestamp(value) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})",
+            value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
 
 
 def _cdx_has_crypto_inventory(data: dict) -> bool:
@@ -973,7 +1047,7 @@ def _spdx_has_crypto_inventory(data: dict) -> bool:
         and data.get("SPDXID") == "SPDXRef-DOCUMENT"
         and data.get("dataLicense") == "CC0-1.0"
         and _named_record(data) and _nonempty_string(data.get("documentNamespace"))
-        and isinstance(creation, dict) and _nonempty_string(creation.get("created"))
+        and isinstance(creation, dict) and _valid_timestamp(creation.get("created"))
         and isinstance(creation.get("creators"), list) and bool(creation["creators"])
         and all(_nonempty_string(creator) for creator in creation["creators"])
         and isinstance(packages, list) and bool(packages)
