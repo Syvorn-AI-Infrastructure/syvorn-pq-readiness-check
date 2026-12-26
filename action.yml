@@ -9,6 +9,9 @@ inputs:
     description: Fail when a check cannot be verified
     required: false
     default: "false"
+branding:
+  icon: 'shield'
+  color: 'purple'
 runs:
   using: composite
   steps:

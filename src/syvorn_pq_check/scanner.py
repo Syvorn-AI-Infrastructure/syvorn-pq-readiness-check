@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 MAX_FILE_BYTES = 8_000_000
 MAX_FILES = 20_000
 MAX_TOTAL_BYTES = 100_000_000

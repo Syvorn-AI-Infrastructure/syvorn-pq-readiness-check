@@ -30,7 +30,7 @@ PYTHONPATH=src python3 -m syvorn_pq_check path/to/repo --format cbom --output cb
 Exit codes: `0` no failed check, `1` at least one failed check, `2` input
 error or unknown checks when `--fail-on-unknown` is set.
 
-## Checks in v0.2.2
+## Checks in v0.2.3
 
 1. Classical signature dependency (`ecrecover`, ECDSA, secp256k1 signals)
 2. Permit / EIP-712 dependency
@@ -82,8 +82,12 @@ gated at 90%. Synthetic results are regression evidence, not real-world
 accuracy; see `benchmarks/quality-results.json` after a run.
 
 See the [technical guide](docs/technical-guide.md) for installation,
-integration and migration guidance, and [methodology](docs/methodology.md)
-for check semantics and limits.
+integration and operation, and [methodology](docs/methodology.md) for check
+semantics and limits.
+
+Repository: https://github.com/Syvorn-AI-Infrastructure/syvorn-pq-readiness-check
+
+Powered by SYVORN.
 
 ## License and trademark
 

@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.2.2 (2026-12-26)
+## 0.2.3
+
+- Marketplace branding (shield icon) for the GitHub Action listing.
+- No scanner rule changes; validation denominators unchanged.
+
+## 0.2.2
 
 Pre-publication self-audit blockers fixed (see
 benchmarks/reaudit-v0.2.2.md): empty CycloneDX/SPDX inventories no longer
@@ -17,7 +22,7 @@ it cannot be parsed as an option; version/license/caps documentation
 aligned across README, SECURITY.md and pyproject.toml. Contributions:
 see CONTRIBUTING.md.
 
-## 0.2.1 (unreleased)
+## 0.2.1
 
 - Real-repo miss fixes: Safe/Unitroller/beacon proxy patterns, multisig
   outside comments with tight threshold, timelock-context delays,
