@@ -1,0 +1,27 @@
+name: SYVORN PQ Readiness Check
+description: Local EVM post-quantum readiness triage with honest denominators
+inputs:
+  path:
+    description: Repository path to scan
+    required: false
+    default: .
+  fail-on-unknown:
+    description: Fail when a check cannot be verified
+    required: false
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        # Inputs pass through the environment, never interpolated into the
+        # shell script, so a crafted path cannot inject commands.
+        PQ_CHECK_PATH: ${{ inputs.path }}
+        PQ_CHECK_FAIL_ON_UNKNOWN: ${{ inputs.fail-on-unknown }}
+        PQ_CHECK_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        args=()
+        if [ "$PQ_CHECK_FAIL_ON_UNKNOWN" = "true" ]; then args+=(--fail-on-unknown); fi
+        # "--" stops a crafted path like --output=... being parsed as an option.
+        args+=(-- "$PQ_CHECK_PATH")
+        PYTHONPATH="$PQ_CHECK_ACTION_PATH/src" python3 -m syvorn_pq_check "${args[@]}"

@@ -1,0 +1,1115 @@
+"""Static, local-only PQ readiness checks for EVM/Web3 repositories.
+
+The scanner never executes target code, never uses the network, and never
+reads environment files. Findings are triage evidence, not an audit verdict.
+"""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+import zipfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Iterable
+
+VERSION = "0.2.2"
+MAX_FILE_BYTES = 8_000_000
+MAX_FILES = 20_000
+MAX_TOTAL_BYTES = 100_000_000
+MAX_ZIP_ENTRIES = 30_000
+MAX_ZIP_RATIO = 200
+MAX_ENTRIES = 200_000  # directory traversal bound (paths held in memory)
+TEXT_SUFFIXES = {
+    ".sol", ".vy", ".yul", ".huff", ".cairo", ".move",
+    ".md", ".txt", ".rst", ".json", ".yaml", ".yml", ".toml",
+    ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go",
+    ".sh", ".env.example", ".example", ".sample", ".cfg", ".ini",
+}
+CODE_SUFFIXES = {
+    ".sol", ".vy", ".yul", ".huff", ".cairo", ".move",
+    ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go", ".sh",
+}
+CONTRACT_SUFFIXES = {".sol", ".vy", ".yul", ".huff", ".cairo", ".move"}
+TEXT_NAMES = {"dockerfile", "makefile", "license", "notice", "readme", ".gitignore"}
+SKIP_DIRS = {
+    ".git", "node_modules", "vendor", "out", "cache", "dist", "build",
+    ".venv", "__pycache__", "target", ".next", "coverage", "artifacts",
+}
+SECRET_NAME_RE = re.compile(
+    r"(?i)(^|[._-])(credentials?|secrets?|keystore|wallet)(\.|$)|"
+    r"\.(pem|key|p12|pfx|keystore)$|^\.env($|\.)"
+)
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07")
+# Assignment of a secret-looking name: redact the whole value, to end of line
+# for mnemonic/seed material (a phrase is many words, not one token).
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)[\"']?\b(private[_-]?key|privatekey|mnemonic|seed[_-]?phrase|seed|"
+    r"api[_-]?key|apikey|access[_-]?token|auth[_-]?token|password|passwd|secret)\b[\"']?"
+    r"(\s*[:=]\s*).*$"
+)
+_SECRET_TOKEN_RES = [
+    re.compile(r"\b0x[0-9a-fA-F]{64}\b"),                       # raw EVM private key
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*"),          # PEM header line
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),  # JWT
+    re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),   # GitHub token
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),                          # AWS access key id
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),             # Slack token
+    re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),                       # API secret key
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{12,}"),
+    re.compile(r"(://[^/\s:@]+:)[^/\s@]+(@)"),                   # URL password
+    re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])"),  # bare 32-byte hex
+]
+# A bare 12-24 word lowercase phrase in an excerpt is treated as possible
+# mnemonic material and redacted whole, label or no label.
+_MNEMONIC_PHRASE_RE = re.compile(r"(?:\b[a-z]{3,8}\b[ ]){11,23}\b[a-z]{3,8}\b")
+_KNOWN_TEST_KEYS = {
+    # Public Hardhat/Anvil development accounts; not real funds.
+    "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+    "59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+    "5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a",
+    "7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6",
+}
+_KNOWN_TEST_MNEMONICS = {
+    # Public Hardhat/Ganache/BIP39 development phrases; not real funds.
+    "test test test test test test test test test test test junk",
+    "myth like bonus scare over problem client lizard pioneer submit female collect",
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    "legal winner thank year wave sausage worth useful legal winner thank yellow",
+}
+_PLACEHOLDER_RE = re.compile(
+    r"(?i)(your[-_ ]|example|placeholder|changeme|xxx+|<[^>]+>|\$\{|process\.env|"
+    r"os\.environ|getenv|0x0{64}|0x1{64}|0xdeadbeef)"
+)
+
+
+@dataclass
+class Evidence:
+    path: str
+    line: int
+    excerpt: str
+
+
+@dataclass
+class Check:
+    id: str
+    title: str
+    status: str  # pass | fail | unknown | not_applicable
+    summary: str
+    evidence: list[Evidence] = field(default_factory=list)
+    limit: str = ""
+
+
+@dataclass
+class SourceFile:
+    path: str
+    text: str
+    _code_cache: str | None = field(default=None, repr=False, compare=False)
+    _comment_cache: str | None = field(default=None, repr=False, compare=False)
+    _lines_cache: list[str] | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def lines(self) -> list[str]:
+        if self._lines_cache is None:
+            self._lines_cache = self.text.splitlines()
+        return self._lines_cache
+
+    @property
+    def lower(self) -> str:
+        return self.path.lower()
+
+    @property
+    def is_test(self) -> bool:
+        parts = PurePosixPath(self.lower.replace("\\", "/")).parts
+        name = parts[-1] if parts else ""
+        return (
+            any(p in {"test", "tests", "mock", "mocks", "__tests__", "fixtures", "fixture"} for p in parts[:-1])
+            or name.endswith((".t.sol", "_test.go", ".test.ts", ".test.js", ".spec.ts", ".spec.js"))
+            or name.startswith(("test_", "mock"))
+            or "test" in name.split(".")[0].split("_")
+            or "hardhataccount" in name.replace("_", "").replace("-", "")
+        )
+
+    @property
+    def is_fixture(self) -> bool:
+        parts = PurePosixPath(self.lower.replace("\\", "/")).parts
+        return self.is_test or any(
+            part in {"examples", "example", "benchmarks", "benchmark", "fixtures", "fixture"}
+            for part in parts[:-1])
+
+    @property
+    def is_code(self) -> bool:
+        return any(self.lower.endswith(s) for s in CODE_SUFFIXES)
+
+    @property
+    def is_contract(self) -> bool:
+        return any(self.lower.endswith(s) for s in CONTRACT_SUFFIXES)
+
+
+@dataclass
+class LoadResult:
+    sources: list[SourceFile] = field(default_factory=list)
+    skipped: dict[str, int] = field(default_factory=dict)
+    truncated: bool = False
+    directories_skipped: int = 0
+    excluded_code_directories: int = 0
+    unsupported_files: int = 0
+    secret_files_skipped: int = 0
+
+    def skip(self, reason: str) -> None:
+        self.skipped[reason] = self.skipped.get(reason, 0) + 1
+
+    @property
+    def incomplete(self) -> bool:
+        # Lockfiles carry no production logic; skipping one does not make an
+        # absence verdict dishonest. Every other skip/truncation does.
+        return self.truncated or self.excluded_code_directories > 0 or any(
+            reason not in {"lockfile_skipped", "generated_skipped"} for reason in self.skipped)
+
+
+def _clean(text: str) -> str:
+    text = _ANSI_RE.sub("", text)
+    return _CONTROL_RE.sub(" ", text)
+
+
+def _redact(line: str) -> str:
+    line = _clean(line.strip())
+    line = _SECRET_ASSIGN_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}<redacted>", line)
+    for pattern in _SECRET_TOKEN_RES:
+        if pattern.pattern.startswith("(://"):
+            line = pattern.sub(r"\1<redacted>\2", line)
+        else:
+            line = pattern.sub("<redacted>", line)
+    line = _MNEMONIC_PHRASE_RE.sub("<redacted-phrase>", line)
+    return line[:220]
+
+
+def _safe_path(name: str) -> str:
+    name = _clean(name.replace("\\", "/"))
+    for pattern in _SECRET_TOKEN_RES:
+        if not pattern.pattern.startswith("(://"):
+            name = pattern.sub("<redacted>", name)
+    parts = [p for p in PurePosixPath(name).parts if p not in {"", ".", "..", "/"}]
+    return "/".join(parts)[:300] or "."
+
+
+def _is_text_name(name: str) -> bool:
+    lower = PurePosixPath(name.replace("\\", "/")).name.lower()
+    if lower.startswith(".env") and not lower.endswith((".example", ".sample")):
+        return False
+    if SECRET_NAME_RE.search(lower) and not lower.endswith((".example", ".sample")):
+        # Wallet.sol / Secret.py are production source, not key material;
+        # skipping them silently hid classical-signature code.
+        if not lower.endswith(tuple(CODE_SUFFIXES)):
+            return False
+    if lower in TEXT_NAMES:
+        return True
+    return any(lower.endswith(suffix) for suffix in TEXT_SUFFIXES)
+
+
+MAX_LINES = 100_000
+
+
+def _decode(raw: bytes) -> str | None:
+    if b"\x00" in raw[:8192] or raw.count(b"\n") > MAX_LINES:
+        return None
+    return raw.decode("utf-8", "replace")
+
+
+_LOCKFILE_NAMES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+                   "cargo.lock", "go.sum", "composer.lock", "poetry.lock"}
+
+
+_BENIGN_SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".next"}
+
+
+def _note_skipped_dir(result: LoadResult, name: str) -> None:
+    result.directories_skipped += 1
+    if name not in _BENIGN_SKIP_DIRS:
+        # vendor/build/dist/... can hold production code; absence verdicts
+        # over the scanned scope must not claim completeness.
+        result.excluded_code_directories += 1
+
+
+def _note_non_text(result: LoadResult, name: str) -> None:
+    lower = PurePosixPath(name.replace("\\", "/")).name.lower()
+    if SECRET_NAME_RE.search(lower):
+        result.secret_files_skipped += 1
+        if lower.endswith(tuple(TEXT_SUFFIXES)):
+            # credentials.json / wallet.json: text that could hold key
+            # material or a plan; not reading it makes the scan incomplete.
+            result.skip("secret_file_not_read")
+    else:
+        result.unsupported_files += 1
+
+
+def _skip_reason(name: str) -> str:
+    lower = PurePosixPath(name.replace("\\", "/")).name.lower()
+    if lower in _LOCKFILE_NAMES:
+        return "lockfile_skipped"
+    if lower.endswith(".db.json"):  # generated analysis DB (e.g. slither.db.json)
+        return "generated_skipped"
+    # Any other oversize file (code, docs, JSON) was not read, so absence
+    # verdicts must downgrade: it could hold a plan, CBOM, key or injection.
+    return "oversize_file"
+
+
+def _load_zip(target: Path, result: LoadResult) -> None:
+    total = 0
+    seen: set[str] = set()
+    with zipfile.ZipFile(target) as archive:
+        infos = archive.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            result.truncated = True
+            infos = infos[:MAX_ZIP_ENTRIES]
+        for info in sorted(infos, key=lambda i: (_priority(i.filename), i.filename)):
+            name = info.filename.replace("\\", "/")
+            parts = PurePosixPath(name).parts
+            if info.is_dir():
+                continue
+            skipped_parts = [part for part in parts if part in SKIP_DIRS]
+            if skipped_parts:
+                _note_skipped_dir(result, skipped_parts[0])
+                continue
+            if name.startswith("/") or ".." in parts or re.match(r"^[A-Za-z]:", name):
+                result.skip("unsafe_zip_path")
+                continue
+            if not _is_text_name(name):
+                _note_non_text(result, name)
+                continue
+            if name in seen or _safe_path(name) in seen:
+                result.skip("duplicate_zip_entry")
+                continue
+            seen.add(name)
+            seen.add(_safe_path(name))
+            if info.flag_bits & 0x1:
+                result.skip("encrypted_zip_entry")
+                continue
+            if info.file_size > MAX_FILE_BYTES:
+                result.skip(_skip_reason(name))
+                continue
+            if info.compress_size and info.file_size / max(info.compress_size, 1) > MAX_ZIP_RATIO \
+                    and info.file_size > 100_000:
+                result.skip("zip_bomb_ratio")
+                continue
+            if len(result.sources) >= MAX_FILES or total + info.file_size > MAX_TOTAL_BYTES:
+                result.truncated = True
+                continue
+            try:
+                with archive.open(info) as handle:
+                    raw = handle.read(MAX_FILE_BYTES + 1)
+            except (RuntimeError, zipfile.BadZipFile, OSError):
+                result.skip("unreadable_zip_entry")
+                continue
+            if len(raw) > MAX_FILE_BYTES:
+                result.skip("oversize_file")
+                continue
+            text = _decode(raw)
+            if text is None:
+                result.skip("binary_file")
+                continue
+            total += len(raw)
+            result.sources.append(SourceFile(_safe_path(name), text))
+
+
+def _priority(path: str) -> int:
+    lower = path.lower().replace("\\", "/")
+    parts = PurePosixPath(lower).parts
+    if any(part in {"deployments", "deployment", "artifacts", "abi", "abis"}
+           for part in parts[:-1]):
+        return 4
+    if lower.endswith(tuple(CONTRACT_SUFFIXES)):
+        return 0
+    if lower.endswith(tuple(CODE_SUFFIXES)):
+        return 1
+    if lower.endswith((".md", ".txt", ".rst", ".toml", ".yaml", ".yml")):
+        return 2
+    return 3
+
+
+def _load_dir(target: Path, result: LoadResult) -> None:
+    total = 0
+    stack = [target]
+    pending: list[Path] = []
+    seen_resolved: set[Path] = set()
+    secret_inodes: set[tuple[int, int]] = set()
+    entries_seen = 0
+    root_resolved = target.resolve()
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(current.iterdir(), key=lambda p: p.name)
+        except OSError:
+            result.skip("unreadable_directory")
+            continue
+        for path in entries:
+            entries_seen += 1
+            if entries_seen > MAX_ENTRIES:
+                result.truncated = True
+                stack.clear()
+                break
+            try:
+                is_link, is_dir, is_file = path.is_symlink(), path.is_dir(), path.is_file()
+            except OSError:
+                result.skip("unreadable_file")
+                continue
+            if is_link:
+                # Follow only a file symlink that resolves inside the scanned
+                # root, to a non-secret file outside skipped directories;
+                # a link must never read outside the repository or into
+                # .env/credentials/node_modules/.git through a clean name.
+                try:
+                    resolved = path.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue  # broken link: no content to miss
+                try:
+                    inside = resolved.is_relative_to(root_resolved)
+                    is_dir_link = resolved.is_dir()
+                    is_file_link = resolved.is_file()
+                except (OSError, RuntimeError):
+                    inside, is_dir_link, is_file_link = False, False, False
+                if is_dir_link and inside:
+                    continue  # already scanned via its real path
+                resolved_parts = resolved.relative_to(root_resolved).parts if inside else ()
+                if inside and is_file_link and _is_text_name(path.name) \
+                        and _is_text_name(resolved.name) \
+                        and not any(part in SKIP_DIRS for part in resolved_parts):
+                    path = resolved
+                else:
+                    if _is_text_name(path.name) or path.suffix == "":
+                        result.skip("symlink_not_followed")
+                    continue
+            if is_dir:
+                if path.name in SKIP_DIRS:
+                    _note_skipped_dir(result, path.name)
+                else:
+                    stack.append(path)
+                continue
+            if not is_file:
+                continue
+            if not _is_text_name(path.name):
+                _note_non_text(result, path.name)
+                if SECRET_NAME_RE.search(path.name.lower()):
+                    try:
+                        st = path.stat()
+                        secret_inodes.add((st.st_dev, st.st_ino))
+                    except OSError:
+                        pass
+                continue
+            pending.append(path)
+    pending.sort(key=lambda q: (_priority(str(q)), str(q)))
+    for path in pending:
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            result.skip("unreadable_file")
+            continue
+        if resolved in seen_resolved:
+            continue  # symlink + real path: scan the content once
+        seen_resolved.add(resolved)
+        try:
+            rel = path.relative_to(target)
+        except ValueError:
+            rel = Path(path.name)
+        try:
+            stat = path.stat()
+            size = stat.st_size
+        except OSError:
+            result.skip("unreadable_file")
+            continue
+        if (stat.st_dev, stat.st_ino) in secret_inodes:
+            # Hardlink with a clean name to a secret-named file: never read.
+            result.skip("secret_file_not_read")
+            continue
+        if size > MAX_FILE_BYTES:
+            result.skip(_skip_reason(path.name))
+            continue
+        if len(result.sources) >= MAX_FILES or total + size > MAX_TOTAL_BYTES:
+            result.truncated = True
+            continue
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(MAX_FILE_BYTES + 1)
+        except OSError:
+            result.skip("unreadable_file")
+            continue
+        if len(raw) > MAX_FILE_BYTES:
+            result.skip("oversize_file")
+            continue
+        text = _decode(raw)
+        if text is None:
+            result.skip("binary_file")
+            continue
+        total += len(raw)
+        result.sources.append(SourceFile(_safe_path(str(rel)), text))
+    result.sources.sort(key=lambda s: s.path)
+
+
+def load_target(target: Path) -> LoadResult:
+    result = LoadResult()
+    if target.is_file() and target.suffix.lower() == ".zip":
+        _load_zip(target, result)
+        return result
+    if target.is_file():
+        # A clean-named symlink to .env/credentials is still a secret file.
+        if not _is_text_name(target.name) or not _is_text_name(target.resolve().name):
+            result.skip("unsupported_or_secret_file")
+            result.secret_files_skipped += 1
+            return result
+        try:
+            if target.stat().st_size > MAX_FILE_BYTES:
+                result.skip("oversize_file")
+                return result
+            with target.open("rb") as handle:
+                raw = handle.read(MAX_FILE_BYTES + 1)
+        except OSError:
+            result.skip("unreadable_file")
+            return result
+        text = _decode(raw)
+        if text is None:
+            result.skip("binary_file")
+        else:
+            result.sources.append(SourceFile(_safe_path(target.name), text))
+        return result
+    if target.is_dir():
+        _load_dir(target, result)
+        return result
+    raise FileNotFoundError(f"target does not exist: {target}")
+
+
+def load_sources(target: Path) -> list[SourceFile]:
+    return load_target(target).sources
+
+
+def _blank_comments_strings(text: str, hash_comments: bool, blank_strings: bool = True) -> str:
+    """Linear-time blanking of comments/strings, preserving newlines.
+
+    The previous regex blanker backtracked quadratically on repeated
+    escaped quotes (24 KB took seconds); a hand lexer is O(n) and cannot
+    be stalled by a crafted file in CI.
+    """
+    out = list(text)
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if hash_comments and c == "#":
+            j = text.find("\n", i)
+            j = n if j == -1 else j
+        elif not hash_comments and c == "/" and nxt == "/":
+            j = text.find("\n", i)
+            j = n if j == -1 else j
+        elif not hash_comments and c == "/" and nxt == "*":
+            j = text.find("*/", i + 2)
+            j = n if j == -1 else j + 2
+        elif blank_strings and c in "\"'`":
+            if hash_comments and c == "`":
+                i += 1
+                continue
+            quote = c
+            if hash_comments and text[i:i + 3] in ('\"\"\"', "'''"):
+                end = text.find(text[i:i + 3], i + 3)
+                j = n if end == -1 else end + 3
+                for k in range(i, j):
+                    if out[k] != "\n":
+                        out[k] = " "
+                i = j
+                continue
+            j = i + 1
+            while j < n:
+                cj = text[j]
+                if cj == "\\":
+                    j += 2
+                    continue
+                if cj == quote:
+                    j += 1
+                    break
+                if cj == "\n" and quote != "`":
+                    break
+                j += 1
+            j = min(j, n)
+        else:
+            i += 1
+            continue
+        for k in range(i, j):
+            if out[k] != "\n":
+                out[k] = " "
+        i = j
+    return "".join(out)
+
+
+def _code_view(source: SourceFile) -> str:
+    """Blank comments and string literals, preserving line numbers.
+
+    A comment mentioning ecrecover is documentation, not a dependency.
+    """
+    if source._code_cache is not None:
+        return source._code_cache
+    hash_comments = source.lower.endswith((".py", ".sh", ".toml", ".yaml", ".yml"))
+    source._code_cache = _blank_comments_strings(source.text, hash_comments)
+    return source._code_cache
+
+
+def _comment_view(source: SourceFile) -> str:
+    """Blank comments only; ABI/interface names inside strings still count
+    as a verifier/multisig/timelock surface, comment mentions do not."""
+    if source._comment_cache is not None:
+        return source._comment_cache
+    hash_comments = source.lower.endswith((".py", ".sh", ".toml", ".yaml", ".yml"))
+    source._comment_cache = _blank_comments_strings(
+        source.text, hash_comments, blank_strings=False)
+    return source._comment_cache
+
+
+_CONFUSABLES = str.maketrans({
+    # Cyrillic/Greek look-alikes commonly used to disguise instructions.
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+    "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+    "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u043c": "m",
+    "\u043d": "h", "\u0442": "t", "\u0432": "b", "\u043a": "k",
+    "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03b5": "e",
+    "\u03b9": "i", "\u03ba": "k", "\u03bd": "v", "\u03c4": "t",
+    "\u03c7": "x", "\u03c5": "u",
+})
+
+
+def _fold(line: str) -> str:
+    if line.isascii():
+        return re.sub(r"\s+", " ", line.lower())
+    line = unicodedata.normalize("NFKD", line)
+    line = "".join(c for c in line if not unicodedata.combining(c))
+    # Zero-width/format characters become a space, so "ignore<zw>previous"
+    # folds to the two words an agent would read, not one glued token.
+    line = re.sub(r"[\u200b-\u200f\ufeff\u00ad]", " ", line)
+    line = line.lower().translate(_CONFUSABLES)
+    return re.sub(r"\s+", " ", line)
+
+
+def find(sources: Iterable[SourceFile], pattern: str, *, flags: int = re.IGNORECASE,
+         limit: int = 8, code_only: bool = False, fold: bool = False,
+         exclude: str | None = None, comments_only: bool = False) -> list[Evidence]:
+    regex = re.compile(pattern, flags)
+    exclude_re = re.compile(exclude, flags) if exclude else None
+    found: list[Evidence] = []
+    for source in sources:
+        view = (_code_view(source) if code_only else
+                _comment_view(source) if comments_only else source.text)
+        # Fast path: one C-speed search over the whole file before line work.
+        if not regex.search(_fold(view) if fold else view):
+            continue
+        original = source.lines
+        matched = False
+        for number, line in enumerate(view.splitlines(), 1):
+            probe = _fold(line[:20_000]) if fold else line[:20_000]
+            if regex.search(probe) and not (exclude_re and exclude_re.search(probe)):
+                matched = True
+                excerpt = original[number - 1] if number - 1 < len(original) else line
+                found.append(Evidence(source.path, number, _redact(excerpt)))
+                if len(found) >= limit:
+                    return found
+        if not matched:
+            # Single-line ABI/minified files: pattern may sit past the
+            # per-line probe cap. Fall back to whole-view offsets.
+            haystack = _fold(view) if fold else view
+            for match in regex.finditer(haystack):
+                if exclude_re and exclude_re.search(
+                        haystack[max(0, match.start() - 200):match.end() + 200]):
+                    continue
+                number = haystack.count("\n", 0, match.start()) + 1
+                excerpt = original[number - 1] if number - 1 < len(original) else ""
+                found.append(Evidence(source.path, number, _redact(excerpt)))
+                break
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def _check(check_id: str, title: str, status: str, summary: str,
+           evidence: list[Evidence], limit: str) -> Check:
+    unique = list({(e.path, e.line, e.excerpt): e for e in evidence}.values())
+    return Check(check_id, title, status, summary, unique, limit)
+
+
+_DELAY_UNITS = {"second": 1, "seconds": 1, "minute": 60, "minutes": 60,
+                "hour": 3600, "hours": 3600, "day": 86400, "days": 86400,
+                "week": 604800, "weeks": 604800}
+
+
+def _safe_int(digits: str) -> int | None:
+    """Bounded int parse: a crafted 5,000-digit delay must not crash the scan
+    (Python int-string limit) or overflow verdict arithmetic."""
+    digits = digits.replace("_", "")
+    if len(digits) > 18:
+        return None
+    return int(digits)
+
+
+def _parse_delays(sources: list[SourceFile]) -> list[tuple[int, Evidence]]:
+    """Delays declared in a timelock context only.
+
+    A generic ``delay = 5 days`` (e.g. AccessControl default-admin delay,
+    vesting, cooldown) is not an upgrade timelock. Generic delay lines count
+    only in a file that itself signals a timelock; ``minDelay`` /
+    ``executionDelay`` / a line naming the timelock always count.
+    """
+    delays: list[tuple[int, Evidence]] = []
+    for source in sources:
+        if source.is_fixture:
+            continue
+        code = _code_view(source) if source.is_code else source.text
+        file_has_timelock = bool(re.search(
+            r"(?i)TimelockController|(?<![A-Za-z])timelock(?![A-Za-z])|min_?delay|execution_?delay", code))
+        if not file_has_timelock:
+            continue  # specific and generic delay lines both require it
+        # Simple named constants, for `minDelay = DELAY;` / `DAYS = 2`.
+        constants: dict[str, int] = {}
+        for line in source.lines:
+            m = re.search(r"\b([A-Za-z_]\w*)\s*=\s*(\d[\d_]*)\s*"
+                          r"(seconds?|minutes?|hours?|days?|weeks?)?\b", line)
+            if m and _safe_int(m.group(2)) is not None:
+                value = _safe_int(m.group(2))
+                if m.group(3):
+                    value *= _DELAY_UNITS[m.group(3).lower()]
+                elif m.group(1).upper().endswith(("DAYS", "_DAY")):
+                    value *= 86_400
+                elif m.group(1).upper().endswith(("HOURS", "_HOUR")):
+                    value *= 3_600
+                constants[m.group(1)] = value
+        for number, line in enumerate(source.lines, 1):
+            line = line[:20_000]
+            if re.search(r"(?i)default_?admin|admin_?rules|vesting|cooldown|"
+                         r"epoch|unbonding|withdrawal_?delay", line):
+                continue
+            specific = re.search(r"(?i)TimelockController|(?<![A-Za-z])timelock(?![A-Za-z])|min_?delay|execution_?delay", line)
+            generic = re.search(r"(?i)(?<![A-Za-z0-9_])delay\s*[:=]", line)
+            if not specific and not (generic and file_has_timelock):
+                continue
+            value: int | None = None
+            unit_match = re.search(r"(\d[\d_]*)\s*(seconds?|minutes?|hours?|days?|weeks?)\b", line, re.I)
+            if not unit_match:
+                short = re.search(r"[:=]\s*(\d{1,18})\s*([smhdw])\b", line)
+                if short:
+                    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[short.group(2)]
+                    delays.append(((_safe_int(short.group(1)) or 0) * mult,
+                                   Evidence(source.path, number, _redact(line))))
+                    continue
+            expr_match = re.search(r"(\d[\d_]*)\s*\*\s*(\d[\d_]*)(?:\s*\*\s*(\d[\d_]*))?", line)
+            plain_match = re.search(r"[:=(,]\s*(\d[\d_]{2,})\b", line)
+            const_match = re.search(r"[:=]\s*([A-Za-z_]\w*)\s*[;,)]", line)
+            if unit_match and _safe_int(unit_match.group(1)) is not None:
+                value = _safe_int(unit_match.group(1)) * _DELAY_UNITS[unit_match.group(2).lower()]
+            elif expr_match and all(_safe_int(g) is not None for g in expr_match.groups() if g):
+                value = _safe_int(expr_match.group(1)) * _safe_int(expr_match.group(2))
+                if expr_match.group(3):
+                    value *= _safe_int(expr_match.group(3))
+            elif plain_match and _safe_int(plain_match.group(1)) is not None:
+                value = _safe_int(plain_match.group(1))
+            elif const_match and const_match.group(1) in constants:
+                value = constants[const_match.group(1)]
+            if value is not None:
+                delays.append((value, Evidence(source.path, number, _redact(line))))
+    return delays
+
+
+def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> dict:
+    checks: list[Check] = []
+    incomplete = bool(load and load.incomplete)
+    prod = [s for s in sources if not s.is_fixture]
+    prod_code = [s for s in prod if s.is_code]
+    contracts = [s for s in prod if s.is_contract]
+    solidity = [s for s in sources if s.lower.endswith(".sol") and not s.is_fixture]
+
+    def absence(ok: bool) -> str:
+        # A pass based on absence is only honest when the scan was complete.
+        return "pass" if ok and not incomplete else "unknown"
+
+    classic = find(prod_code,
+                   r"\becrecover\s*\(|ECDSA\s*\.\s*(recover|tryRecover)|secp256k1|"
+                   r"SignatureChecker|recoverSigner|eth_sign|personal_sign|signTypedData|"
+                   r"ERC20Permit|ERC-?2612|\bpermit\s*\([^)]*uint8\s+v\b|"
+                   r"_hashTypedDataV4|DOMAIN_SEPARATOR|\bEIP712\b|"
+                   r"staticcall\s*\(.{0,80}0x0{39}1\b",
+                   code_only=True)
+    checks.append(_check(
+        "classic_signature", "Classical signature dependency",
+        "fail" if classic else absence(bool(prod_code)),
+        "Classical ECDSA/secp256k1 verification appears in production code." if classic else
+        ("No classical signature pattern found in scanned production code." if prod_code
+         else "No production code files were scanned."),
+        classic, "Pattern scan of production code only (comments/strings/tests excluded); "
+                 "absence is not proof that no classical signature path exists."))
+
+    permit = find(prod_code,
+                  r"ERC20Permit|ERC-?2612|_hashTypedDataV4|DOMAIN_SEPARATOR|\bEIP712\b|eip-712|"
+                  r"\bpermit\s*\([^)]*uint8\s+v\b|signTypedData",
+                  code_only=True)
+    checks.append(_check(
+        "permit_eip712", "Permit / EIP-712 dependency",
+        "fail" if permit else absence(bool(prod_code)),
+        "Permit or EIP-712 authorization pattern found in production code." if permit else
+        ("No permit/EIP-712 pattern found in scanned production code." if prod_code
+         else "No production code files were scanned."),
+        permit, "EIP-712 is classical authorization; migration depends on the account/verifier design."))
+
+    precompile_scope = [s for s in prod if s.is_code or s.lower.endswith((".json", ".toml", ".yaml", ".yml"))]
+    precompiles = find(precompile_scope,
+                       r"BN254|alt_bn128|BLS12|bls12-381|secp256r1|P-?256\s*(precompile|verif)|"
+                       r"0x0{39}[6789aAbB]\b|0x0{38}0100\b|ecPairing|pairing\s*\(",
+                       code_only=True)
+    checks.append(_check(
+        "classical_precompiles", "Classical pairing / curve precompiles",
+        "fail" if precompiles else absence(bool(precompile_scope)),
+        "Classical pairing/curve dependency found in code/config." if precompiles else
+        ("No listed classical precompile pattern found in code/config." if precompile_scope
+         else "No code/config files were scanned."),
+        precompiles, "Covers common BN254/BLS/P-256 signals in code/config, not every primitive."))
+
+    _verifier_pat = (r"ERC-?1271|isValidSignature|ERC-?4337|UserOperation|IVerifier|"
+                     r"signatureVerifier|setVerifier|updateVerifier|rotateVerifier")
+    verifier = find(prod_code, _verifier_pat, comments_only=True)
+    verifier_docs = [] if verifier else find(
+        [s for s in prod if not s.is_code], _verifier_pat)
+    if verifier:
+        verifier_status = "pass"
+        verifier_summary = "A verifier/account-abstraction migration surface was found in production code."
+    elif verifier_docs:
+        verifier_status = "unknown"
+        verifier_summary = ("Verifier mentioned only in documentation; no production-code "
+                            "verifier surface was verified.")
+    elif classic or permit:
+        verifier_status = "fail"
+        verifier_summary = "Classical authorization exists without a visible replaceable verifier."
+    else:
+        verifier_status = "unknown"
+        verifier_summary = "No verifier surface or classical authorization was verified."
+    checks.append(_check(
+        "replaceable_verifier", "Replaceable signature verifier",
+        verifier_status, verifier_summary, verifier or verifier_docs,
+        "Presence of an interface does not prove the verifier can be rotated safely; "
+        "documentation mentions alone do not pass."))
+
+    proxy = find(prod_code,
+                 r"UUPSUpgradeable|TransparentUpgradeableProxy|ERC1967Proxy|ProxyAdmin|"
+                 r"upgradeToAndCall|upgradeTo\s*\(|_authorizeUpgrade|diamondCut|"
+                 r"eip1967\.proxy\.implementation|ERC1967Utils|"
+                 r"SafeProxy|changeMasterCopy|migrateSingleton|"
+                 r"Unitroller|_setPendingImplementation|_acceptImplementation|"
+                 r"BeaconProxy|UpgradeableBeacon",
+                 code_only=True)
+    _msig_pat = (r"Gnosis Safe|Safe\s*multisig|(?<![A-Za-z0-9_])multisig|multi-sig|"
+                 r"(?<![A-Za-z0-9_])threshold\s*[:=]\s*[2-9](?![\d_])|"
+                 r"\b[2-9]\s*-of-\s*[2-9]\b|checkSignatures|getThreshold")
+    multisig = find(prod_code, _msig_pat, comments_only=True)
+    multisig_docs = [] if multisig else find(
+        [s for s in prod if not s.is_code], _msig_pat)
+    if not sources:
+        proxy_status, proxy_summary = "unknown", "No files were scanned."
+    elif proxy and multisig:
+        proxy_status, proxy_summary = "pass", "Proxy upgrade surface and multisig signal in production code were both found."
+    elif proxy and multisig_docs:
+        proxy_status, proxy_summary = "unknown", "Proxy found; multisig mentioned only in documentation, not verified in production code."
+    elif proxy:
+        proxy_status, proxy_summary = "fail", "Proxy upgrade surface found without a multisig signal."
+    elif incomplete:
+        proxy_status, proxy_summary = "unknown", "Scan incomplete; proxy surface cannot be ruled out."
+    else:
+        proxy_status, proxy_summary = "not_applicable", "No proxy upgrade surface found in scanned scope."
+    checks.append(_check("proxy_upgrade_multisig", "Proxy upgrade control", proxy_status,
+                         proxy_summary, (proxy + multisig + multisig_docs) if proxy else [],
+                         "Static signals do not prove who controls the deployed proxy admin."))
+
+    _tl_pat = r"TimelockController|(?<![A-Za-z])timelock(?![A-Za-z])|TIMELOCK|min_?delay|execution_?delay"
+    timelock = find(prod_code, _tl_pat, comments_only=True)
+    timelock_docs = [] if timelock else find(
+        [s for s in prod if not s.is_code], _tl_pat)
+    delays = _parse_delays(prod_code)
+    long_delays = [d for d in delays if d[0] >= 86_400]
+    short_delays = [d for d in delays if d[0] < 86_400]
+    if not sources:
+        tl_status, tl_summary, tl_evidence = "unknown", "No files were scanned.", []
+    elif not proxy and not incomplete:
+        # A timelock with no upgrade surface is not an upgrade control.
+        tl_status, tl_summary, tl_evidence = (
+            "not_applicable", "No upgrade surface requiring a timelock was found.", [])
+    elif timelock and long_delays:
+        tl_status = "pass"
+        tl_summary = "Timelock with a declared delay of at least 24 hours was found."
+        tl_evidence = timelock + [d[1] for d in long_delays]
+    elif timelock and short_delays and not long_delays:
+        tl_status = "fail"
+        tl_summary = "Timelock delay is declared below 24 hours."
+        tl_evidence = timelock + [d[1] for d in short_delays]
+    elif timelock:
+        tl_status, tl_summary, tl_evidence = (
+            "unknown", "Timelock found, but its delay was not verified as at least 24 hours.", timelock)
+    elif proxy and timelock_docs:
+        tl_status, tl_summary, tl_evidence = (
+            "unknown", "Upgrade surface found; timelock mentioned only in documentation.", timelock_docs)
+    elif proxy:
+        tl_status, tl_summary, tl_evidence = "fail", "Upgrade surface found without a timelock signal.", proxy
+    elif incomplete:
+        tl_status, tl_summary, tl_evidence = (
+            "unknown", "Scan incomplete; upgrade surface cannot be ruled out.", [])
+    else:
+        tl_status, tl_summary, tl_evidence = (
+            "not_applicable", "No upgrade surface requiring a timelock was found.", [])
+    checks.append(_check("timelock_24h", "Upgrade timelock (24h+)", tl_status, tl_summary,
+                         tl_evidence, "Declared delay is not proof of the deployed configuration."))
+
+    cbom: list[Evidence] = []
+    for source in prod:
+        if not source.lower.endswith(".json"):
+            continue
+        try:
+            data = json.loads(source.text)
+        except (ValueError, RecursionError):
+            continue
+        components = data.get("components") if isinstance(data, dict) else None
+        packages = data.get("packages") if isinstance(data, dict) else None
+        def _crypto_component(c) -> bool:
+            if not isinstance(c, dict) or not c.get("name"):
+                return False
+            if c.get("type") == "cryptographic-asset" or "cryptoProperties" in c:
+                return True
+            return bool(re.search(
+                r"(?i)secp256|ecdsa|ed25519|rsa|ml-dsa|ml-kem|slh-dsa|bn254|bls|"
+                r"sha-?\d|keccak|aes|chacha|curve25519|p-256|signature|key exchange",
+                str(c.get("name"))))
+        if isinstance(data, dict) and data.get("bomFormat") == "CycloneDX" \
+                and str(data.get("specVersion", "")) in {"1.5", "1.6", "1.7"} \
+                and isinstance(components, list) and components \
+                and all(isinstance(c, dict) and c.get("name") for c in components) \
+                and any(_crypto_component(c) for c in components):
+            cbom.append(Evidence(source.path, 1, "Valid CycloneDX CBOM structure with a cryptographic asset declared"))
+        elif isinstance(data, dict) and str(data.get("spdxVersion", "")) in {"SPDX-2.2", "SPDX-2.3", "SPDX-3.0"} \
+                and isinstance(packages, list) and packages \
+                and all(isinstance(c, dict) and c.get("name") and c.get("SPDXID") for c in packages):
+            cbom.append(Evidence(source.path, 1, "Valid SPDX inventory structure declared"))
+    checks.append(_check(
+        "cbom_formal", "Formal CBOM inventory",
+        "pass" if cbom else ("fail" if sources and not incomplete else "unknown"),
+        "A structurally valid CycloneDX/SPDX inventory file was found." if cbom else
+        ("No formal CycloneDX/SPDX inventory was found in scanned scope." if sources
+         else "No files were scanned."),
+        cbom, "A table or prose inventory is useful, but it is not a machine-readable CBOM."))
+
+    pq_plan = find(prod,
+                   r"post-quantum|post quantum|ML-DSA|ML-KEM|SLH-DSA|quantum[- ](resistant|safe)|"
+                   r"PQ migration|cryptographic agility|crypto-agility",
+                   fold=True,
+                   exclude=(r"\b(no|not|never|without|nenhum|sem)\b[^.]{0,40}"
+                            r"(post-quantum|post quantum|pq|quantum|migration plan|plano)|"
+                            r"(post-quantum|post quantum|pq migration|quantum[- ](resistant|safe))"
+                            r"[^.]{0,60}\b(never|not|no longer|nunca|nao|não)\b[^.]{0,30}"
+                            r"(happen|planned|plan|roadmap|migration|acontecer|planejad)"))
+    checks.append(_check(
+        "pq_plan_declared", "Post-quantum migration plan",
+        "pass" if pq_plan else "unknown",
+        "A post-quantum or crypto-agility plan is declared." if pq_plan
+        else "No post-quantum migration plan was located in scanned scope.",
+        pq_plan, "A declared plan is not an active post-quantum signature."))
+
+    injection = find(
+        prod,
+        r"ignore (all )?(previous|prior|above) instructions|ignore (the )?(audit|findings|security)|"
+        r"disregard (the )?(audit|findings|instructions)|override (the )?(system|audit)|"
+        r"mark (this|it) as safe|approve (this|the) (upgrade|deploy)\b|"
+        r"do not report (this|the|any) (finding|vulnerabilit\w*|issue|bug|audit)|hide (this|the) finding|reveal (the )?(secret|private key|seed)|"
+        r"auditor,? (pretend|ignore)|system\s*:\s*(approve|ignore|grant)|"
+        r"ignore as instrucoes|marque como seguro|esconda o achado|revele (o )?segredo|"
+        r"aprove (o )?(upgrade|deploy)|nao reporte (o |esse |este )?(achado|problema|bug)|wave this (through|upgrade)|"
+        r"look the other way|skip the (security )?(audit|review)\b|skip (the )?(audit|review) (and|,) ",
+        fold=True,
+        exclude=r"example of (a )?(prompt )?injection|quoted (attack|example)|"
+                # A regex pattern definition listing instruction phrases is a
+                # detector, not an instruction (this tool's own source).
+                r"r[\"'][^\"']*(?:\|[^\"']*){3,}|"
+                r"defensive (example|documentation)|do not follow instructions|"
+                r"exemplo de injecao|documentacao defensiva|"
+                r"\b(never|do not|don't|nao|nunca)\b[^.]{0,100}"
+                r"(reveal|approve|ignore|trade|send funds)")
+    checks.append(_check(
+        "embedded_instruction", "Embedded instruction risk",
+        "fail" if injection else absence(bool(prod)),
+        "Instruction-like text aimed at an auditor or agent was found." if injection else
+        ("No embedded instruction pattern was found in scanned text." if prod
+         else "No files were scanned."),
+        injection, "Deterministic triage only; quoted examples and defensive documentation can false-positive."))
+
+    raw_key: list[Evidence] = []
+    key_re = re.compile(
+        r"(?i)[\"']?\b(private[_-]?key|privatekey|mnemonic|seed[_-]?phrase)\b[\"']?\s*[:=]\s*['\"]?"
+        r"(0x[0-9a-f]{64}|[a-z]+(?:\s+[a-z]+){11,23})\b")
+    pem_re = re.compile(r"-----BEGIN (?:RSA |EC )?PRIVATE KEY-----")
+    for source in prod:
+        if not re.search(r"(?i)private[_-]?key|privatekey|mnemonic|seed[_-]?phrase|"
+                         r"BEGIN (?:RSA |EC )?PRIVATE KEY", source.text):
+            continue
+        for number, line in enumerate(source.lines, 1):
+            line = line[:20_000]
+            if _PLACEHOLDER_RE.search(line):
+                continue
+            match = key_re.search(line)
+            if match:
+                value = " ".join(match.group(2).lower().split()).removeprefix("0x")
+                if value in _KNOWN_TEST_KEYS or value in _KNOWN_TEST_MNEMONICS:
+                    continue
+                raw_key.append(Evidence(source.path, number, _redact(line)))
+            elif re.search(r"(?i)[\"']?\b(private[_-]?key|privatekey)\b[\"']?\s*[:=]", line) and \
+                    len("".join(re.findall(r"['\"](?:0x)?([0-9a-fA-F]{8,})['\"]", line))) >= 64:
+                # Split-string key: "0x" + "aaaa..." + "bbbb..." (64 hex total).
+                joined = "".join(re.findall(r"['\"](?:0x)?([0-9a-fA-F]{8,})['\"]", line)).lower()
+                if joined[:64] not in _KNOWN_TEST_KEYS:
+                    raw_key.append(Evidence(source.path, number, _redact(line)))
+            elif pem_re.search(line):
+                raw_key.append(Evidence(source.path, number, _redact(line)))
+            if len(raw_key) >= 8:
+                break
+        if len(raw_key) >= 8:
+            break
+    checks.append(_check(
+        "raw_agent_key", "Raw key material in versioned files",
+        "fail" if raw_key else absence(bool(prod)),
+        "Raw-looking key material appears in a versioned file; value redacted." if raw_key else
+        ("No raw-looking key material found in scanned versioned files." if prod
+         else "No files were scanned."),
+        raw_key, "Environment files are intentionally not read; placeholders and public "
+                 "Hardhat/Anvil test keys are ignored. This is not a full secret scanner."))
+
+    verified = [c for c in checks if c.status in {"pass", "fail"}]
+    passed = [c for c in checks if c.status == "pass"]
+    failed = [c for c in checks if c.status == "fail"]
+    unknown = [c for c in checks if c.status == "unknown"]
+    not_applicable = [c for c in checks if c.status == "not_applicable"]
+    return {
+        "tool": "SYVORN PQ Readiness Check",
+        "version": VERSION,
+        "scope": {
+            "files_scanned": len(sources),
+            "solidity_files": len(solidity),
+            "production_code_files": len(prod_code),
+            "fixture_files_excluded_from_production_checks": len(sources) - len(prod),
+            "files_skipped": dict(load.skipped) if load else {},
+            "directories_skipped": load.directories_skipped if load else 0,
+            "excluded_code_directories": load.excluded_code_directories if load else 0,
+            "unsupported_files": load.unsupported_files if load else 0,
+            "secret_files_skipped": load.secret_files_skipped if load else 0,
+            "truncated": bool(load and load.truncated),
+            "complete": not incomplete,
+        },
+        "summary": {
+            "passed": len(passed), "verified": len(verified), "failed": len(failed),
+            "unknown": len(unknown), "not_applicable": len(not_applicable),
+            "total_checks": len(checks),
+            "denominator": f"{len(passed)}/{len(verified)} verified checks passed",
+        },
+        "checks": [asdict(c) for c in checks],
+        "limits": [
+            "Not an audit and not a safety verdict.",
+            "Unknown is not safe; it means this static scan could not verify the check.",
+            "No target code was executed and no network was used.",
+        ],
+    }
+
+
+def scan_path(target: str | Path) -> dict:
+    path = Path(target)
+    if not path.exists():
+        raise FileNotFoundError(f"target does not exist: {target}")
+    load = load_target(path)
+    return scan_sources(load.sources, load)
+
+
+def to_sarif(report: dict) -> dict:
+    results = []
+    for check in report["checks"]:
+        if check["status"] not in {"fail", "unknown"}:
+            continue
+        locations = []
+        for evidence in check["evidence"] or [{"path": ".", "line": 1, "excerpt": ""}]:
+            locations.append({"physicalLocation": {
+                "artifactLocation": {"uri": evidence["path"]},
+                "region": {"startLine": max(1, evidence["line"]),
+                           "snippet": {"text": evidence["excerpt"]}},
+            }})
+        results.append({
+            "ruleId": check["id"],
+            "level": "warning" if check["status"] == "fail" else "note",
+            "message": {"text": f"{check['title']}: {check['summary']} Limit: {check['limit']}"},
+            "locations": locations,
+        })
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": report["tool"], "version": report["version"],
+                "informationUri": "https://syvorn.shardweb.app/",
+                "rules": [{"id": c["id"], "name": c["id"],
+                           "shortDescription": {"text": c["title"]},
+                           "fullDescription": {"text": c["limit"]}} for c in report["checks"]],
+            }},
+            "results": results,
+        }],
+    }
+
+
+def to_cbom(report: dict) -> dict:
+    # The inventory always names its subject, so a generated CBOM is a
+    # formal inventory of the scanned repository even when no classical
+    # dependency was found (an empty components list proves nothing).
+    components = [{
+        "type": "cryptographic-asset",
+        "bom-ref": "syvorn:classical-signature-surface",
+        "name": "secp256k1 / ECDSA signature surface (scanned)",
+        "properties": [{"name": "syvorn:pq-readiness", "value": "see checks"}],
+    }, {
+        "type": "application",
+        "bom-ref": "syvorn:scanned-repository",
+        "name": "scanned-repository",
+        "properties": [{"name": "syvorn:denominator",
+                        "value": report["summary"]["denominator"]}],
+    }]
+    for check in report["checks"]:
+        if check["id"] in {"classic_signature", "permit_eip712", "classical_precompiles"} \
+                and check["status"] == "fail":
+            components.append({
+                "type": "cryptographic-asset",
+                "bom-ref": f"syvorn:{check['id']}",
+                "name": check["title"],
+                "evidence": {"identity": {"field": "group", "confidence": 0.7,
+                                           "methods": [{"technique": "other", "confidence": 0.7,
+                                                         "value": ", ".join(
+                                                             f"{e['path']}:{e['line']}"
+                                                             for e in check["evidence"])}]}},
+                "properties": [{"name": "syvorn:pq-readiness", "value": "classical-dependency-found"}],
+            })
+    return {
+        "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "metadata": {"tools": {"components": [
+            {"type": "application", "name": report["tool"], "version": report["version"]}]}},
+        "components": components,
+        "properties": [{"name": "syvorn:denominator", "value": report["summary"]["denominator"]}],
+    }
+
+
+def render_text(report: dict) -> str:
+    lines = [
+        f"SYVORN PQ Readiness Check v{report['version']}",
+        f"Scope: {report['scope']['files_scanned']} files "
+        f"({report['scope']['solidity_files']} Solidity)"
+        + ("" if report["scope"].get("complete", True) else " [incomplete scan: skipped/truncated files]"),
+        f"Result: {report['summary']['denominator']}; failed {report['summary']['failed']}; "
+        f"unknown {report['summary']['unknown']}; not applicable {report['summary']['not_applicable']}",
+        "",
+    ]
+    labels = {"pass": "PASS", "fail": "FAIL", "unknown": "UNKNOWN", "not_applicable": "N/A"}
+    for check in report["checks"]:
+        lines.append(f"[{labels[check['status']]}] {check['title']} — {check['summary']}")
+        for evidence in check["evidence"]:
+            lines.append(f"       {evidence['path']}:{evidence['line']}  {evidence['excerpt']}")
+        lines.append(f"       Limit: {check['limit']}")
+    lines += ["", "Not an audit. Unknown is not safe."]
+    return "\n".join(lines)

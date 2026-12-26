@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "syvorn-pq-readiness-check"
+version = "0.2.2"
+description = "Local EVM post-quantum readiness triage with honest denominators"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "SYVORN" }]
+dependencies = []
+
+[project.scripts]
+syvorn-pq-check = "syvorn_pq_check.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

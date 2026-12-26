@@ -1,0 +1,46 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "SYVORN PQ Readiness Check",
+          "version": "0.2.2"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "syvorn:classical-signature-surface",
+      "name": "secp256k1 / ECDSA signature surface (scanned)",
+      "properties": [
+        {
+          "name": "syvorn:pq-readiness",
+          "value": "see checks"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "syvorn:scanned-repository",
+      "name": "scanned-repository",
+      "properties": [
+        {
+          "name": "syvorn:denominator",
+          "value": "8/8 verified checks passed"
+        }
+      ]
+    }
+  ],
+  "properties": [
+    {
+      "name": "syvorn:denominator",
+      "value": "8/8 verified checks passed"
+    }
+  ]
+}
