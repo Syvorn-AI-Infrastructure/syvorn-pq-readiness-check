@@ -793,6 +793,60 @@ def _crypto_name(name: str) -> bool:
         r"p-256|openssl|libsodium)(?![a-z0-9])", name))
 
 
+_CDX_COMPONENT_TYPES = frozenset({
+    "application", "framework", "library", "container", "platform", "operating-system",
+    "device", "device-driver", "firmware", "file", "machine-learning-model", "data",
+})
+_CDX_ASSET_TYPES = ("algorithm", "certificate", "protocol", "related-crypto-material")
+
+
+def _cdx_component_supported(component, spec_version: str) -> bool:
+    if not _named_record(component):
+        return False
+    kind = component.get("type")
+    if not isinstance(kind, str) or (
+        kind not in _CDX_COMPONENT_TYPES and (spec_version == "1.5" or kind != "cryptographic-asset")
+    ):
+        return False
+    if "bom-ref" in component and (
+        not isinstance(component["bom-ref"], str) or not component["bom-ref"]
+    ):
+        return False
+    if "version" in component and (
+        not isinstance(component["version"], str)
+        or (spec_version != "1.5" and len(component["version"]) > 1024)
+    ):
+        return False
+    if "versionRange" in component and (
+        spec_version != "1.7" or "version" in component or component.get("isExternal") is False
+        or not isinstance(component["versionRange"], str) or not 1 <= len(component["versionRange"]) <= 4096
+    ):
+        return False
+    if "cryptoProperties" in component:
+        properties = component["cryptoProperties"]
+        return (
+            spec_version != "1.5" and isinstance(properties, dict)
+            and properties.get("assetType") in _CDX_ASSET_TYPES
+            and all(isinstance(properties[key], dict) for key in (
+                "algorithmProperties", "certificateProperties", "relatedCryptoMaterialProperties",
+                "protocolProperties",
+            ) if key in properties)
+        )
+    return True
+
+
+def _cdx_has_crypto_inventory(data: dict) -> bool:
+    spec_version, components = data.get("specVersion"), data.get("components")
+    revision = data.get("version", 1)
+    return (
+        spec_version in ("1.5", "1.6", "1.7")
+        and type(revision) is int and revision >= 1
+        and isinstance(components, list) and bool(components)
+        and all(_cdx_component_supported(c, spec_version) for c in components)
+        and any(c["type"] == "cryptographic-asset" or _crypto_name(c["name"]) for c in components)
+    )
+
+
 def _spdx_has_crypto_inventory(data: dict) -> bool:
     creation, packages = data.get("creationInfo"), data.get("packages")
     return (
@@ -809,6 +863,12 @@ def _spdx_has_crypto_inventory(data: dict) -> bool:
             and isinstance(pkg.get("SPDXID"), str)
             and re.fullmatch(r"SPDXRef-[A-Za-z0-9.\-]+", pkg["SPDXID"])
             and _nonempty_string(pkg.get("downloadLocation"))
+            and all(key not in pkg or isinstance(pkg[key], str) for key in (
+                "licenseDeclared", "licenseConcluded", "copyrightText",
+            ))
+            and (data["spdxVersion"] != "SPDX-2.2" or all(_nonempty_string(pkg.get(key)) for key in (
+                "licenseDeclared", "licenseConcluded", "copyrightText",
+            )))
             for pkg in packages
         )
         and any(_crypto_name(pkg["name"]) for pkg in packages)
@@ -990,14 +1050,7 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
         if not isinstance(data, dict):
             continue
         if data.get("bomFormat") == "CycloneDX":
-            components = data.get("components")
-            valid = (
-                data.get("specVersion") in ("1.5", "1.6", "1.7")
-                and isinstance(components, list) and bool(components)
-                and all(_named_record(c) and _nonempty_string(c.get("type")) for c in components)
-                and any(c["type"] == "cryptographic-asset" or _crypto_name(c["name"])
-                        for c in components)
-            )
+            valid = _cdx_has_crypto_inventory(data)
         elif "spdxVersion" in data or source.lower.endswith(".spdx.json"):
             valid = _spdx_has_crypto_inventory(data)
         else:
@@ -1009,7 +1062,7 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
     checks.append(_check(
         "cbom_formal", "Formal CBOM inventory",
         "pass" if cbom else ("unknown" if unverified_cbom or incomplete or not sources else "fail"),
-        "A structurally valid CycloneDX/SPDX inventory file was found." if cbom else
+        "A CycloneDX/SPDX inventory passed basic checks for structure and cryptographic evidence." if cbom else
         ("An inventory candidate could not be verified as a cryptographic inventory."
          if unverified_cbom else "No formal CycloneDX/SPDX inventory was found in scanned scope."),
         cbom or unverified_cbom,

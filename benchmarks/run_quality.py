@@ -9,7 +9,7 @@ Gates (all must be >= 90%):
   - labeled benchmark verdict accuracy (per-check statuses)
   - fuzz invariant pass rate
   - unit test pass rate
-  - line coverage of scanner.py + cli.py during benchmark, CLI exercise and unit tests
+  - line coverage of scanner.py, cli.py, _fileio.py and _zip_limits.py during benchmark, CLI exercise and unit tests
 """
 from __future__ import annotations
 
@@ -43,7 +43,8 @@ PRECOMPILE_SOL = "contract Zk { function verify() external pure returns (bool) {
 VERIFIER_SOL = ("interface IVerifier { function isValidSignature(bytes32 h, bytes calldata s) "
                 "external view returns (bytes4); } contract Account { IVerifier public signatureVerifier; }")
 PROXY_SOL = "contract Vault is UUPSUpgradeable { function _authorizeUpgrade(address) internal override {} }"
-VALID_CBOM = json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": [{"type": "cryptographic-asset", "name": "secp256k1"}]})
+VALID_CBOM = (ROOT / "examples/migration-ready/cbom.json").read_text(encoding="utf-8")
+VALID_CBOM_15 = (ROOT / "tests/fixtures/cbom/cyclonedx-1.5.json").read_text(encoding="utf-8")
 
 
 def systematic_cases() -> list[dict]:
@@ -156,8 +157,7 @@ def adversarial_cases() -> list[dict]:
               classical_precompiles="unknown")),
         ("fake-cbom-text", [clean, SourceFile("notes.json", '{"note": "bomFormat CycloneDX"}')], base()),
         ("invalid-cbom-json", [clean, SourceFile("cbom.json", '{"bomFormat": "CycloneDX", ')], base(cbom_formal="unknown")),
-        ("valid-cbom-15", [clean, SourceFile("cbom.json", json.dumps(
-            {"bomFormat": "CycloneDX", "specVersion": "1.5", "components": [{"type": "cryptographic-asset", "name": "ECDSA"}]}))], base(cbom_formal="pass")),
+        ("valid-cbom-15", [clean, SourceFile("cbom.json", VALID_CBOM_15)], base(cbom_formal="pass")),
         ("hardhat-test-key", [clean, SourceFile("hardhat.config.ts",
          'const k = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";')], base()),
         ("mnemonic-raw", [clean, SourceFile("config.example",
@@ -363,8 +363,10 @@ def fuzz(iterations: int = 2000) -> dict:
 
 
 def coverage() -> dict:
-    targets = {str((ROOT / "src/syvorn_pq_check/scanner.py").resolve()),
-               str((ROOT / "src/syvorn_pq_check/cli.py").resolve())}
+    targets = {
+        str((ROOT / "src/syvorn_pq_check" / name).resolve())
+        for name in ("scanner.py", "cli.py", "_fileio.py", "_zip_limits.py")
+    }
     executable: dict[str, set[int]] = {}
     for path in targets:
         # Statement lines inside functions (coverage.py style): continuation

@@ -7,12 +7,17 @@ from pathlib import Path
 _SUPPORTS_DIR_FD = os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
 
 
+def require_secure_access() -> None:
+    """Fail explicitly when the platform cannot enforce secure opens."""
+    if (not _SUPPORTS_DIR_FD
+            or not all(isinstance(getattr(os, flag, None), int) for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))):
+        raise OSError("safe file access is unavailable on this platform")
+
+
 @contextmanager
 def open_parent(path: Path):
     """Pin the parent directory without following links in any component."""
-    if (not _SUPPORTS_DIR_FD
-            or not all(hasattr(os, flag) for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))):
-        raise OSError("safe file access is unavailable on this platform")
+    require_secure_access()
     path = path.absolute()
     flags = getattr(os, "O_SEARCH", getattr(os, "O_PATH", os.O_RDONLY))
     flags |= os.O_DIRECTORY | os.O_NOFOLLOW

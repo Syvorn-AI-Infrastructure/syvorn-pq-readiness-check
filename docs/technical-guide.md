@@ -73,18 +73,34 @@ error, or unknown checks when `--fail-on-unknown` is set.
 
 ## GitHub Action / CI integration
 
-This repository is a composite action. In a workflow:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a31c9410f627e0388dfb0694ee34b6c973e30935c7550c575d4951cc897ce579 -->
+
+This repository is a composite action. Check out the repository before
+running the scan. For example, in a job on `ubuntu-latest`:
 
 ```yaml
-- uses: Syvorn-AI-Infrastructure/syvorn-pq-readiness-check@v0.2.3
-  with:
-    path: .
-    fail-on-unknown: "false"
+steps:
+  - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+    with:
+      persist-credentials: false
+  - uses: Syvorn-AI-Infrastructure/syvorn-pq-readiness-check@v0.2.3
+    with:
+      path: .
+      fail-on-unknown: "false"
 ```
 
-Inputs pass through environment variables, never shell interpolation, and
-the scanned path is passed after `--`, so a crafted path cannot inject
-commands or options. Pin a tag or commit SHA in production workflows.
+Inputs pass through environment variables, and the scanned path is passed
+after `--`, so a crafted path cannot inject commands or options.
+Pin a tag or commit SHA in production workflows.
+
+The CLI requires descriptor-relative file access and support for
+`O_DIRECTORY`, `O_NOFOLLOW`, and `O_NONBLOCK`. On platforms without them,
+it reports an error and exits with status 2, even for an empty target.
+Use a runner with these features, such as Ubuntu.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Embedding in your protocol or system
 

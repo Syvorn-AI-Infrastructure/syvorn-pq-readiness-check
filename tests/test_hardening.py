@@ -71,9 +71,9 @@ class HardeningTests(unittest.TestCase):
         fake = scan_sources([SourceFile("src/A.sol", CLEAN),
                              SourceFile("x.json", '{"note":"bomFormat CycloneDX"}')])
         self.assertEqual(by_id(fake)["cbom_formal"]["status"], "fail")
-        good = scan_sources([SourceFile("src/A.sol", CLEAN), SourceFile(
-            "cbom.json", json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6",
-                                     "components": [{"type": "cryptographic-asset", "name": "secp256k1"}]}))])
+        fixture = ROOT / "examples/migration-ready/cbom.json"
+        good = scan_sources([SourceFile("src/A.sol", CLEAN),
+                             SourceFile("cbom.json", fixture.read_text(encoding="utf-8"))])
         self.assertEqual(by_id(good)["cbom_formal"]["status"], "pass")
 
     def test_negated_pq_plan_is_unknown(self):
@@ -178,10 +178,6 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(first, second)
         s = first["summary"]
         self.assertEqual(s["verified"] + s["unknown"] + s["not_applicable"], 10)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class RealRepoMissTests(unittest.TestCase):
@@ -606,3 +602,6 @@ class TestReauditBlockers(unittest.TestCase):
         ])
         self.assertEqual(by_id(report)["pq_plan_declared"]["status"], "unknown")
         self.assertEqual(by_id(report)["cbom_formal"]["status"], "unknown")
+
+if __name__ == "__main__":
+    unittest.main()

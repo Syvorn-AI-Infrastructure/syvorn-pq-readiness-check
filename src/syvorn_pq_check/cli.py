@@ -8,7 +8,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-from ._fileio import open_parent, same_file
+from ._fileio import open_parent, require_secure_access, same_file
 from .scanner import VERSION, render_text, scan_path, to_cbom, to_sarif
 
 
@@ -58,6 +58,7 @@ def main(argv=None) -> int:
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
     try:
+        require_secure_access()
         target = Path(args.target)
         target_before = target.stat() if args.output else None
         report = scan_path(target)

@@ -25,13 +25,35 @@ class PartOneAuditTests(unittest.TestCase):
             footer = data.rfind(b"PK\x05\x06")
             data[footer + 8:footer + 12] = b"\x01\x00\x01\x00"
             path.write_bytes(data)
-            for constant in ("MAX_ZIP_ENTRIES", "MAX_ZIP_DIRECTORY_BYTES"):
-                with self.subTest(constant=constant), patch.object(scanner, constant, 1), \
-                        patch.object(zipfile, "ZipInfo", side_effect=AssertionError("allocated ZipInfo")):
-                    scope = scanner.scan_path(path)["scope"]
-                self.assertTrue(scope["truncated"])
-                self.assertFalse(scope["complete"])
-                self.assertEqual(scope["files_scanned"], 0)
+            with patch.object(scanner, "MAX_ZIP_ENTRIES", 1), \
+                    patch.object(zipfile, "ZipInfo", side_effect=AssertionError("allocated ZipInfo")):
+                scope = scanner.scan_path(path)["scope"]
+            self.assertTrue(scope["truncated"])
+            self.assertFalse(scope["complete"])
+            self.assertEqual(scope["files_scanned"], 0)
+
+    def test_zip_central_directory_byte_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for count in (1, 2):
+                path = Path(tmp) / f"{count}.zip"
+                with zipfile.ZipFile(path, "w") as archive:
+                    for i in range(count):
+                        archive.writestr(f"{i}.sol", CLEAN)
+                data = path.read_bytes()
+                footer = data.rfind(b"PK\x05\x06")
+                size = int.from_bytes(data[footer + 12:footer + 16], "little")
+                limit = 80  # Above ZIP/ZIP64 footer reads; between one and two headers.
+                self.assertEqual(size > limit, count == 2)
+                with patch.object(scanner, "MAX_ZIP_DIRECTORY_BYTES", limit):
+                    if count == 2:
+                        with patch.object(zipfile, "ZipInfo", side_effect=AssertionError("allocated ZipInfo")):
+                            scope = scanner.scan_path(path)["scope"]
+                        self.assertTrue(scope["truncated"])
+                        self.assertEqual(scope["files_scanned"], 0)
+                    else:
+                        scope = scanner.scan_path(path)["scope"]
+                        self.assertTrue(scope["complete"])
+                        self.assertEqual(scope["files_scanned"], 1)
 
     def test_directory_stops_consuming_iterator_at_limit(self):
         real_scandir = scanner.os.scandir
@@ -66,25 +88,44 @@ class PartOneAuditTests(unittest.TestCase):
                     self.assertEqual(by_id(result)["classical_precompiles"]["status"], expected)
 
     def test_inventory_requires_crypto_evidence_and_basic_structure(self):
-        spdx = {
-            "spdxVersion": "SPDX-2.3", "SPDXID": "SPDXRef-DOCUMENT",
-            "dataLicense": "CC0-1.0", "name": "inventory",
-            "documentNamespace": "https://example.test/spdx/inventory",
-            "creationInfo": {"created": "2026-01-01T00:00:00Z", "creators": ["Tool: test"]},
-            "packages": [{"name": "OpenSSL", "SPDXID": "SPDXRef-OpenSSL", "downloadLocation": "NOASSERTION"}],
-        }
-        cdx = {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1}
-        for fmt, data, expected in [
-            ("spdx", spdx, "pass"),
-            ("spdx", {**spdx, "creationInfo": {}}, "unknown"),
-            ("spdx", {**spdx, "packages": [{**spdx["packages"][0], "name": "parser"}]}, "unknown"),
-            ("cdx", {**cdx, "components": [{"type": "cryptographic-asset", "name": "ECDSA"}]}, "pass"),
-            ("cdx", {**cdx, "components": [{"type": "library", "name": "parser", "cryptoProperties": {}}]}, "unknown"),
-            ("cdx", {**cdx, "components": [{"type": "cryptographic-asset"}]}, "unknown"),
-        ]:
-            with self.subTest(fmt=fmt, expected=expected, data=data):
-                report = scanner.scan_sources([scanner.SourceFile(f"{fmt}.json", json.dumps(data))])
-                self.assertEqual(by_id(report)["cbom_formal"]["status"], expected)
+        root = Path(__file__).resolve().parents[1]
+        fixtures = root / "tests/fixtures/cbom"
+
+        def status(data):
+            report = scanner.scan_sources([scanner.SourceFile("cbom.json", json.dumps(data))])
+            return by_id(report)["cbom_formal"]["status"]
+
+        for version in ("1.5", "1.6", "1.7"):
+            path = (root / "examples/migration-ready/cbom.json" if version == "1.6"
+                    else fixtures / f"cyclonedx-{version}.json")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            with self.subTest(version=version):
+                self.assertEqual(status(data), "pass")
+                self.assertEqual(status({**data, "version": True}), "unknown")
+                component, = data["components"]
+                self.assertEqual(status({**data, "components": [{**component, "version": []}]}), "unknown")
+                self.assertEqual(status({**data, "components": [{**component, "version": ""}]}), "pass")
+                self.assertEqual(status({**data, "components": [{"type": "bogus", "name": "ECDSA"}]}), "unknown")
+                self.assertEqual(status({**data, "components": [{"type": "library", "name": 17}]}), "unknown")
+                self.assertEqual(status({**data, "components": [{"type": "library", "name": "parser"}]}), "unknown")
+                self.assertEqual(status({**data, "components": [{"type": "cryptographic-asset",
+                                                                "name": "ECDSA", "cryptoProperties": {}}]}), "unknown")
+        asset = {"type": "cryptographic-asset", "name": "ECDSA", "cryptoProperties": {"assetType": "algorithm"}}
+        for version, expected in (("1.5", "unknown"), ("1.6", "pass"), ("1.7", "pass")):
+            self.assertEqual(status({"bomFormat": "CycloneDX", "specVersion": version,
+                                     "components": [asset]}), expected)
+        for version in ("2.2", "2.3"):
+            data = json.loads((fixtures / f"spdx-{version}.json").read_text(encoding="utf-8"))
+            package, = data["packages"]
+            with self.subTest(version=version):
+                self.assertEqual(status(data), "pass")
+                self.assertEqual(status({**data, "creationInfo": {}}), "unknown")
+                self.assertEqual(status({**data, "packages": [{**package, "name": "parser"}]}), "unknown")
+                self.assertEqual(status({**data, "packages": [{**package, "downloadLocation": []}]}), "unknown")
+                self.assertEqual(status({**data, "packages": [{**package, "licenseDeclared": 12}]}), "unknown")
+                omitted = {k: v for k, v in package.items() if k != "licenseDeclared"}
+                self.assertEqual(status({**data, "packages": [omitted]}),
+                                 "unknown" if version == "2.2" else "pass")
 
     def test_export_lists_only_evidenced_assets(self):
         for body, incomplete, asset in [(CLEAN, False, False), (CLASSIC, True, True)]:
