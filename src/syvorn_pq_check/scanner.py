@@ -18,7 +18,7 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
-from ._fileio import open_parent, same_file
+from ._fileio import open_parent, require_secure_access, same_file
 
 from ._zip_limits import BoundedZipInput, ZipMetadataLimit
 
@@ -706,7 +706,7 @@ def _safe_int(digits: str) -> int | None:
 
 
 _TIMELOCK_CONTEXT = re.compile(
-    r"TimelockController|(?<![A-Za-z])timelock(?![A-Za-z])|min_?delay|execution_?delay",
+    r"TimelockController|(?:upgrade_?)?timelock|(?:min_?|execution_?)delay",
     re.I,
 )
 _DELAY_NAME = re.compile(
@@ -720,7 +720,7 @@ _DELAY_VALUE = re.compile(
 _SHORT_DELAY_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
 
-def _delay_value(expression: str, name: str = "") -> int | None:
+def _delay_value(expression: str) -> int | None:
     match = _DELAY_VALUE.fullmatch(expression.strip())
     if not match:
         return None
@@ -737,45 +737,111 @@ def _delay_value(expression: str, name: str = "") -> int | None:
             if multiplier is None:
                 return None
             value *= multiplier
-    elif name.upper().endswith(("DAYS", "_DAY")):
-        value *= 86_400
-    elif name.upper().endswith(("HOURS", "_HOUR")):
-        value *= 3_600
     return value
 
 
+_SOLIDITY_SCOPE = re.compile(
+    r"\b(?:contract|library|interface)\s+(\w+)[^;{}]{0,4096}\{|[{}]", re.I,
+)
+_NON_UPGRADE_DELAY = re.compile(
+    r"vesting|cooldown|default_?admin|admin_?rules|withdrawal|unbonding|epoch", re.I,
+)
+_SCOPED_TIMELOCK = re.compile(r"(?:upgrade_?)?timelock(?:controller)?", re.I)
+_DELAY_DECLARATION = re.compile(
+    r"\bu?int\d*\s+(?:(?:public|private|internal|external|constant|immutable)\s+)*([A-Za-z_]\w*)\s*;",
+    re.I,
+)
+_TIMELOCK_CONSTRUCTION = re.compile(r"\b(?:(new)\s+)?TimelockController\s*\(", re.I)
+
+
+def _delay_scopes(code: str):
+    """Keep declarations in their own Solidity contract or library."""
+    scope, start, outside, depth = None, 0, 0, 0
+    for token in _SOLIDITY_SCOPE.finditer(code):
+        if depth == 0 and token.group(1):
+            if token.start() > outside:
+                yield None, outside, token.start()
+            scope, start, depth = token.group(1), token.end(), 1
+        elif depth and token[0].endswith("{"):
+            depth += 1
+        elif depth and token[0] == "}":
+            depth -= 1
+            if depth == 0:
+                yield scope, start, token.start()
+                outside = token.end()
+    if depth:
+        yield scope, start, len(code)
+    elif outside < len(code):
+        yield None, outside, len(code)
+
+
 def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]], bool]:
-    """Read simple values bound to a timelock name in code."""
+    """Read declared delay values; unresolved candidates block a pass."""
     delays: list[tuple[int, Evidence]] = []
-    ambiguous = False
+    uncertain = False
     for source in sources:
         if source.is_fixture:
             continue
         code = _code_view(source)
         if not _TIMELOCK_CONTEXT.search(code):
             continue
-        constants: dict[str, set[int | None]] = {}
-        candidates: list[tuple[str, int, str]] = []
-        for number, line in enumerate(code.splitlines(), 1):
-            line = line[:20_000]
-            for name, expression in _ASSIGNMENT.findall(line):
-                constants.setdefault(name, set()).add(_delay_value(expression, name))
-                if _DELAY_NAME.fullmatch(name):
-                    candidates.append((expression, number, line))
-            for expression in re.findall(r"\bTimelockController\s*\(([^,();]+)[,)]", line, re.I):
-                candidates.append((expression, number, line))
-        for expression, number, line in candidates:
-            value = _delay_value(expression)
-            evidence = Evidence(source.path, number, _redact(line))
-            if value is not None:
-                delays.append((value, evidence))
-            else:
-                values = constants.get(expression.strip(), set())
-                if len(values) > 1:
-                    ambiguous = True
-                elif values and None not in values:
-                    delays.append((next(iter(values)), evidence))
-    return delays, ambiguous
+        newlines = [match.start() for match in re.finditer("\n", code)]
+        for scope, start, stop in _delay_scopes(code):
+            if (scope and _NON_UPGRADE_DELAY.search(scope)) or _NON_UPGRADE_DELAY.search(
+                    PurePosixPath(source.path).stem):
+                continue
+            named_timelock = bool(scope and _SCOPED_TIMELOCK.fullmatch(scope))
+
+            def is_delay(name):
+                return bool(_DELAY_NAME.fullmatch(name) and (
+                    name.lower() != "delay" or named_timelock))
+
+            assignments: dict[str, set[int | None]] = {}
+            delayed_names: set[str] = set()
+            declared: set[str] = set()
+            candidates: list[tuple[str, int, str]] = []
+            depth = 0
+            for number, line in enumerate(code[start:stop].splitlines(), bisect_right(newlines, start - 1) + 1):
+                if len(line) > 20_000:
+                    uncertain = True
+                    depth += line.count("{") - line.count("}")
+                    continue
+                segments = re.split(r"([{}])", line)
+                for segment in segments:
+                    if segment == "{":
+                        depth += 1
+                    elif segment == "}":
+                        depth -= 1
+                    else:
+                        for name, expression in _ASSIGNMENT.findall(segment):
+                            if depth == 0:
+                                assignments.setdefault(name, set()).add(_delay_value(expression))
+                            if is_delay(name) and (depth == 0 or name in declared or name in delayed_names):
+                                delayed_names.add(name)
+                                candidates.append((expression, number, line))
+                        if depth == 0:
+                            declared.update(name for name in _DELAY_DECLARATION.findall(segment)
+                                            if is_delay(name))
+                for constructor in _TIMELOCK_CONSTRUCTION.finditer(line):
+                    tail = re.split(r"[;{}]", line[constructor.end():], maxsplit=1)[0]
+                    first, separator, _ = tail.partition(",")
+                    # Single-argument casts and calls with a complex first
+                    # argument are not verified constructor delays.
+                    if separator:
+                        candidates.append((first, number, line))
+                    elif constructor[1] or ")" not in first:
+                        uncertain = True
+            uncertain |= bool(declared.difference(delayed_names))
+            for expression, number, line in candidates:
+                value = _delay_value(expression)
+                if value is None:
+                    values = assignments.get(expression.strip(), set())
+                    if len(values) != 1 or None in values:
+                        uncertain = True
+                        continue
+                    value = next(iter(values))
+                delays.append((value, Evidence(source.path, number, _redact(line))))
+    return delays, uncertain
 
 
 def _nonempty_string(value) -> bool:
@@ -841,6 +907,7 @@ def _cdx_has_crypto_inventory(data: dict) -> bool:
     return (
         spec_version in ("1.5", "1.6", "1.7")
         and type(revision) is int and revision >= 1
+        and ("metadata" not in data or isinstance(data["metadata"], dict))
         and isinstance(components, list) and bool(components)
         and all(_cdx_component_supported(c, spec_version) for c in components)
         and any(c["type"] == "cryptographic-asset" or _crypto_name(c["name"]) for c in components)
@@ -1006,7 +1073,7 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
             "not_applicable", "No upgrade surface requiring a timelock was found.", [])
     elif timelock and (ambiguous_delay or (long_delays and short_delays)):
         tl_status, tl_summary, tl_evidence = (
-            "unknown", "Conflicting timelock delays could not be associated with the upgrade surface.",
+            "unknown", "A relevant timelock delay is unresolved or conflicts with another declared value.",
             timelock + [d[1] for d in delays])
     elif timelock and long_delays:
         tl_status = "pass"
@@ -1068,17 +1135,21 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
         cbom or unverified_cbom,
         "Checks basic inventory structure and crypto evidence; does not perform full schema validation."))
 
-    pq_plan = find(prod,
-                   r"post-quantum|post quantum|ML-DSA|SLH-DSA|quantum[- ](resistant|safe)|"
-                   r"PQ migration|cryptographic agility|crypto-agility|"
-                   r"(?:(?:plan(?:s|ned)?|roadmap|evaluat\w*|migrat\w*|adopt\w*)\b[^.]{0,80}\bML-KEM|"
-                   r"\bML-KEM\b[^.]{0,80}\b(?:plan(?:s|ned)?|roadmap|evaluat\w*|migrat\w*|adopt\w*))",
-                   fold=True,
-                   exclude=(r"\b(no|not|never|without|nenhum|sem)\b[^.]{0,40}"
-                            r"(post-quantum|post quantum|pq|quantum|ml-kem|migration plan|plano)|"
-                            r"(post-quantum|post quantum|pq migration|ml-kem|quantum[- ](resistant|safe))"
-                            r"[^.]{0,60}\b(never|not|no longer|nunca|nao|não)\b[^.]{0,30}"
-                            r"(happen|planned|plan|roadmap|migration|acontecer|planejad)"))
+    pq_topic = (r"post[- ]quantum|ml-dsa|ml-kem|slh-dsa|quantum[- ](?:resistant|safe)|"
+                r"pq migration|cryptographic agility|crypto-agility")
+    plan_signal = (r"plans?|planned|planning|roadmap|will\s+(?:evaluat\w*|adopt\w*|migrat\w*|"
+                   r"deploy\w*|implement\w*|integrat\w*)|evaluat(?:e|ing)\b")
+    pq_plan = find(
+        prod,
+        rf"\b(?:{pq_topic})\b[^.!?]{{0,120}}\b(?:{plan_signal})\b|"
+        rf"\b(?:{plan_signal})\b[^.!?]{{0,120}}\b(?:{pq_topic})\b",
+        fold=True,
+        exclude=(r"\b(no|not|never|without|nenhum|sem|nunca|nao|rejected|discarded|abandoned|shelved)\b[^.!?]{0,100}"
+                 rf"\b(?:{pq_topic}|{plan_signal})\b|"
+                 rf"\b(?:{pq_topic}|{plan_signal})\b[^.!?]{{0,100}}"
+                 r"\b(never|rejected|discarded|abandoned|ruled out|shelved|cancelled|canceled|"
+                 r"not (?:be|planned|adop\w*|proceed\w*|migrat\w*))\b"),
+    )
     checks.append(_check(
         "pq_plan_declared", "Post-quantum migration plan",
         "pass" if pq_plan else "unknown",
@@ -1190,6 +1261,7 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
 
 
 def scan_path(target: str | Path) -> dict:
+    require_secure_access()
     path = Path(target)
     if not path.exists():
         raise FileNotFoundError(f"target does not exist: {target}")

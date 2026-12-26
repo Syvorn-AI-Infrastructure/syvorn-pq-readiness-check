@@ -17,11 +17,13 @@ import io
 import itertools
 import json
 import random
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -234,7 +236,7 @@ def adversarial_cases() -> list[dict]:
         ("variable-delay", [clean, SourceFile("src/P.sol", PROXY_SOL),
          SourceFile("src/T.sol", "contract T { uint256 constant DAYS = 2; TimelockController t; uint256 minDelay = DAYS; }"),
          SourceFile("src/Admin.sol", "contract Admin { function getThreshold() external {} }")],
-         base(proxy_upgrade_multisig="pass", timelock_24h="pass")),
+         base(proxy_upgrade_multisig="pass", timelock_24h="fail")),
     ]
     return [{"name": n, "files": f, "expected": e} for n, f, e in cases]
 
@@ -587,15 +589,36 @@ def unit_tests() -> dict:
                           cwd=ROOT, capture_output=True, text=True)
     tail = (proc.stderr or proc.stdout).strip().splitlines()
     ran = 0
-    for line in tail:
-        if line.startswith("Ran "):
-            ran = int(line.split()[1])
+    for index, line in enumerate(tail):
+        match = re.fullmatch(r"Ran (\d+) tests? in [\d.]+s", line)
+        if match:
+            ran = int(match[1])
+            tail[index] = f"Ran {ran} tests"
     ok = proc.returncode == 0
     return {"tests_ran": ran, "passed": ran if ok else 0,
             "pass_rate": 1.0 if ok else 0.0, "output_tail": tail[-3:]}
 
 
+def source_revision() -> str | None:
+    """Only name a revision when the benchmark runs from that source tree."""
+    try:
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=normal", "--",
+             ".", ":(exclude)benchmarks/quality-results.json"],
+            cwd=ROOT, text=True, stderr=subprocess.DEVNULL,
+        )
+        if not status:
+            return subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, stderr=subprocess.DEVNULL,
+            ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return None
+
+
 def main() -> int:
+    revision = source_revision()
+    run_date = datetime.now(timezone.utc).date().isoformat()
     bench = run_benchmark()
     fz = fuzz()
     cov = coverage()
@@ -607,11 +630,12 @@ def main() -> int:
         "line_coverage": cov["line_coverage"],
     }
     result = {"tool": "SYVORN PQ Readiness Check", "synthetic_only": True,
+              "source_revision": revision, "run_date_utc": run_date,
               "benchmark": bench, "fuzz": fz, "coverage": cov, "unit": unit,
               "gates": gates, "gate_threshold": 0.90,
               "all_gates_pass": all(v >= 0.90 for v in gates.values())}
     out = ROOT / "benchmarks" / "quality-results.json"
-    out.write_text(json.dumps(result, indent=2) + "\n")
+    out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(json.dumps({**gates, "benchmark_cases": bench["cases"],
                       "verdicts": bench["verdicts"],
                       "fail_precision": bench["fail_precision"],

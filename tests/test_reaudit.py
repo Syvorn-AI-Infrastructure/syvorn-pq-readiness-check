@@ -1,0 +1,98 @@
+import importlib.util
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from test_hardening import CLEAN, ROOT, by_id
+from syvorn_pq_check import _fileio, scan_path, scan_sources
+from syvorn_pq_check.scanner import SourceFile
+
+
+class ReauditTests(unittest.TestCase):
+    def test_only_associated_upgrade_delays_can_verify(self):
+        cases = {
+            "contract Vesting { uint minDelay = 2 days; }": "unknown",
+            "contract T { TimelockController t; uint delay = 2 days; }": "unknown",
+            "contract T { TimelockController t; uint vestingDelay = 2 days; }": "unknown",
+            "contract Timelock { uint delay = 2 days; }": "pass",
+            "contract Timelock { function vest() external { uint delay = 2 days; } }": "unknown",
+            "contract T { uint minDelay; constructor() { minDelay = 2 days; } }": "pass",
+            "contract T { uint minDelay = 2 days; uint executionDelay = config.delay(); }": "unknown",
+            "contract T { uint minDelay = 2 days; uint executionDelay; }": "unknown",
+            "contract T { uint minDelay = 2 days; constructor() { minDelay = config.delay(); } }": "unknown",
+            "contract T { uint minDelay = 2 days; uint executionDelay = 2; }": "unknown",
+            "contract T { uint minDelay = 2 days; /* executionDelay = config.delay(); */ }": "pass",
+            "contract T { uint constant DAYS = 2; uint minDelay = DAYS; }": "fail",
+            "contract T { uint constant DAYS = 2 days; uint minDelay = DAYS; }": "pass",
+            "contract T { uint minDelay = DELAY; } contract Vesting { uint DELAY = 2 days; }": "unknown",
+            "contract T { TimelockController t = new TimelockController(2 days, p, e, a); }": "pass",
+            "contract T { uint minDelay = 2 days; "
+            "TimelockController t = new TimelockController(config.offset(), p, e, a); }": "unknown",
+            "contract T { uint minDelay = 2 days; } contract U { uint executionDelay = config.delay(); }": "unknown",
+        }
+        for code, expected in cases.items():
+            with self.subTest(code=code):
+                sources = [SourceFile("P.sol", "contract P is UUPSUpgradeable {}"), SourceFile("T.sol", code)]
+                self.assertEqual(by_id(scan_sources(sources))["timelock_24h"]["status"], expected)
+
+    def test_pq_plan_requires_forward_intent(self):
+        cases = {
+            "The dependency supports post-quantum signatures.": "unknown",
+            "This tool supports ML-KEM.": "unknown",
+            "We evaluated ML-KEM and rejected it.": "unknown",
+            "Rejected proposal: evaluate ML-KEM.": "unknown",
+            "Post-quantum support was evaluated and discarded.": "unknown",
+            "Post-quantum migration plan: adopt ML-DSA next year.": "pass",
+            "Our roadmap includes ML-KEM.": "pass",
+            "We will evaluate post-quantum alternatives.": "pass",
+        }
+        for body, expected in cases.items():
+            with self.subTest(body=body):
+                report = scan_sources([SourceFile("README.md", body)])
+                self.assertEqual(by_id(report)["pq_plan_declared"]["status"], expected)
+
+    def test_cyclonedx_metadata_requires_object_for_each_version(self):
+        import json
+        for version in ("1.5", "1.6", "1.7"):
+            fixture = (
+                ROOT / "examples/migration-ready/cbom.json" if version == "1.6"
+                else ROOT / f"tests/fixtures/cbom/cyclonedx-{version}.json"
+            )
+            data = json.loads(fixture.read_text(encoding="utf-8"))
+            for metadata, expected in [({}, "pass"), (True, "unknown"), ([], "unknown"),
+                                       ("text", "unknown"), (None, "unknown")]:
+                with self.subTest(version=version, metadata=metadata):
+                    source = SourceFile("cbom.json", json.dumps({**data, "metadata": metadata}))
+                    self.assertEqual(by_id(scan_sources([source]))["cbom_formal"]["status"], expected)
+
+    def test_path_api_requires_same_capabilities_as_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "A.sol"
+            source.write_text(CLEAN, encoding="utf-8")
+            empty = root / "empty"
+            empty.mkdir()
+            self.assertEqual(scan_path(source)["scope"]["files_scanned"], 1)
+            self.assertTrue(scan_path(empty)["scope"]["complete"])
+            for path in (source, empty):
+                with self.subTest(path=path), patch.object(_fileio, "_SUPPORTS_DIR_FD", False):
+                    with self.assertRaisesRegex(OSError, "safe file access is unavailable"):
+                        scan_path(path)
+
+    def test_benchmark_normalizes_success_output_and_dirty_provenance(self):
+        spec = importlib.util.spec_from_file_location("pq_quality", ROOT / "benchmarks/run_quality.py")
+        quality = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(quality)
+        reports = []
+        for duration in ("0.214", "1.354"):
+            completed = subprocess.CompletedProcess([], 0, "", f"Ran 42 tests in {duration}s\n\nOK\n")
+            with patch.object(quality.subprocess, "run", return_value=completed):
+                reports.append(quality.unit_tests())
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual(reports[0]["tests_ran"], 42)
+        with patch.object(quality.subprocess, "check_output", return_value=" M src/example.py\n"):
+            self.assertIsNone(quality.source_revision())
+        with patch.object(quality.subprocess, "check_output", side_effect=["", "a" * 40 + "\n"]):
+            self.assertEqual(quality.source_revision(), "a" * 40)

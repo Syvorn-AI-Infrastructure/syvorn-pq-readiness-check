@@ -506,7 +506,7 @@ class TestAuditBlockersV022(unittest.TestCase):
             'uint minDelay = 42;': "fail",
             'uint minDelay = 2 days; uint executionDelay = 0;': "unknown",
             'uint DELAY = 2 days; uint DELAY = 0; uint minDelay = DELAY;': "unknown",
-            'uint constant DAYS = 2; uint minDelay = DAYS;': "pass",
+            'uint constant DAYS = 2; uint minDelay = DAYS;': "fail",
             'uint minDelay = 24 * 60 * 60;': "pass",
             'uint UPGRADE_TIMELOCK_DELAY = 2 days;': "pass",
         }

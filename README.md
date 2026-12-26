@@ -87,7 +87,16 @@ python3 benchmarks/run_quality.py
 The quality gate measures a labeled synthetic benchmark (public-style
 repositories), fuzz invariants, unit tests and statement coverage, each
 gated at 90%. Synthetic results are regression evidence, not real-world
-accuracy; see `benchmarks/quality-results.json` after a run.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:99dbacbe3ba4f796e30212ca025103b75ee36657b00869af8549738f68fa0141 -->
+
+accuracy; see `benchmarks/quality-results.json` after a run. The report records
+the UTC run date and the tested Git revision when the source tree is clean.
+For changes that are not committed, or when Git provenance is unavailable,
+the revision field is null.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 See the [technical guide](docs/technical-guide.md) for installation,
 integration and operation, and [methodology](docs/methodology.md) for check

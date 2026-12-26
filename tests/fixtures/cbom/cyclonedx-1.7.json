@@ -10,5 +10,11 @@
         "assetType": "algorithm"
       }
     }
-  ]
+  ],
+  "metadata": {
+    "component": {
+      "type": "application",
+      "name": "Fixture application"
+    }
+  }
 }
