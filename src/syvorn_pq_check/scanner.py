@@ -772,6 +772,10 @@ _CONSTANT_DECLARATION = re.compile(
     r"constant\s+([A-Za-z_]\w*)\b",
     re.I,
 )
+_FILE_CONSTANT_ASSIGNMENT = re.compile(
+    _CONSTANT_DECLARATION.pattern + r"[ \t]*=(?!=)([^;{}\n]*);",
+    _CONSTANT_DECLARATION.flags,
+)
 _DELAY_VALUE = re.compile(
     r"(\d[\d_]{0,35})(?:\s*(seconds?|minutes?|hours?|days?|weeks?|[smhdw])"
     r"|\s*\*\s*(\d[\d_]{0,35})(?:\s*\*\s*(\d[\d_]{0,35}))?)?", re.I,
@@ -821,24 +825,47 @@ _TIMELOCK_CONSTRUCTION = re.compile(r"\b(?:(new)\s+)?TimelockController\s*\(", r
 
 
 def _delay_scopes(code: str):
-    """Keep declarations in their own Solidity contract or library."""
+    """Yield file regions and isolated Solidity contract, library, or interface bodies."""
     scope, header, start, outside, depth = None, "", 0, 0, 0
     for token in _SOLIDITY_SCOPE.finditer(code):
         if depth == 0 and token.group(1):
             if token.start() > outside:
                 yield None, "", outside, token.start()
             scope, header, start, depth = token[1], token[0], token.end(), 1
-        elif depth and token[0].endswith("{"):
+        elif token[0].endswith("{"):
             depth += 1
         elif depth and token[0] == "}":
             depth -= 1
-            if depth == 0:
+            if depth == 0 and scope is not None:
                 yield scope, header, start, token.start()
                 outside = token.end()
-    if depth:
+                scope = None
+    if depth and scope is not None:
         yield scope, header, start, len(code)
     elif outside < len(code):
         yield None, "", outside, len(code)
+
+
+def _file_delay_constants(code: str, scopes) -> dict[str, set[int | None]]:
+    """Read literal constants outside contract and free function bodies."""
+    constants: dict[str, set[int | None]] = {}
+    for scope, _, start, stop in scopes:
+        if scope is not None:
+            continue
+        depth = 0
+        for line in code[start:stop].splitlines():
+            if len(line) > 20_000:
+                depth += line.count("{") - line.count("}")
+                continue
+            for segment in re.split(r"([{}])", line):
+                if segment == "{":
+                    depth += 1
+                elif segment == "}":
+                    depth -= 1
+                elif depth == 0:
+                    for name, expression in _FILE_CONSTANT_ASSIGNMENT.findall(segment):
+                        constants.setdefault(name, set()).add(_delay_value(expression))
+    return constants
 
 
 def _has_controller_declaration(body: str) -> bool:
@@ -867,7 +894,9 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
         if not _TIMELOCK_CONTEXT.search(code):
             continue
         newlines = [match.start() for match in re.finditer("\n", code)]
-        for scope, header, start, stop in _delay_scopes(code):
+        scopes = list(_delay_scopes(code))
+        file_constants = _file_delay_constants(code, scopes)
+        for scope, header, start, stop in scopes:
             if (scope and _NON_UPGRADE_DELAY.search(scope)) or _NON_UPGRADE_DELAY.search(
                     PurePosixPath(source.path).stem):
                 continue
@@ -894,6 +923,7 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
             assignments: dict[str, set[int | None]] = {}
             assignment_counts: dict[str, int] = {}
             constants: set[str] = set()
+            uninitialized: set[str] = set()
             delayed_names: set[str] = set()
             declared: set[str] = set()
             candidates: list[tuple[str, int, str]] = []
@@ -931,10 +961,11 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
                             if is_delay(name) and (depth == 0 or name in declared or name in delayed_names):
                                 delayed_names.add(name)
                                 candidates.append((expression, number, line))
+                        declarations = _DELAY_DECLARATION.findall(segment)
+                        uninitialized.update(declarations)
                         if depth == 0:
                             constants.update(_CONSTANT_DECLARATION.findall(segment))
-                            declared.update(name for name in _DELAY_DECLARATION.findall(segment)
-                                            if is_delay(name))
+                            declared.update(name for name in declarations if is_delay(name))
                 for constructor in _TIMELOCK_CONSTRUCTION.finditer(line):
                     tail = re.split(r"[;{}]", line[constructor.end():], maxsplit=1)[0]
                     first, separator, _ = tail.partition(",")
@@ -950,6 +981,8 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
                 if value is None:
                     name = expression.strip()
                     values = assignments.get(name, set())
+                    if scope and name not in assignment_counts and name not in uninitialized:
+                        values = file_constants.get(name, set())
                     reassigned = assignment_counts.get(name, 0) > 1 and name not in constants
                     if reassigned or len(values) != 1 or None in values:
                         uncertain = True
@@ -969,7 +1002,7 @@ def _named_record(record) -> bool:
 
 def _crypto_name(name: str) -> bool:
     return bool(re.search(
-        r"(?i)(?<![a-z0-9])(?:secp256[kr]1|ecdsa|ed25519|rsa|ml-dsa|ml-kem|slh-dsa|"
+        r"(?i)(?<![a-z0-9])(?:secp256[kr]1|ecdsa|ecdh|ed25519|rsa|ml-dsa|ml-kem|slh-dsa|"
         r"bn254|bls(?:12-381)?|sha-?\d+|keccak\d*|aes(?:-?\d+)?|chacha20|curve25519|"
         r"p-256|openssl|libsodium)(?![a-z0-9])", name))
 
@@ -1291,7 +1324,8 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
     pq_topic = (r"post[- ]quantum|ml-dsa|ml-kem|slh-dsa|quantum[- ](?:resistant|safe)|"
                 r"pq migration|cryptographic agility|crypto-agility")
     plan_signal = (r"plans?|planned|planning|roadmap|will\s+(?:evaluat\w*|adopt\w*|migrat\w*|"
-                   r"deploy\w*|implement\w*|integrat\w*)|(?:am|is|are)\s+migrating|evaluat(?:e|ing)\b")
+                   r"deploy\w*|implement\w*|integrat\w*|be\s+migrating)|"
+                   r"(?:am|is|are)\s+migrating|evaluat(?:e|ing)\b")
     pq_plan = find(
         prod,
         rf"\b(?:{pq_topic})\b[^.!?]{{0,120}}\b(?:{plan_signal})\b|"

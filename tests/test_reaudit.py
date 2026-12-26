@@ -39,6 +39,16 @@ class ReauditTests(unittest.TestCase):
             "contract T is TimelockController { uint minDelay = 2 days; /* executionDelay = config.delay(); */ }": "pass",
             "contract T is TimelockController { uint constant DAYS = 2; uint minDelay = DAYS; }": "fail",
             "contract T is TimelockController { uint constant DAYS = 2 days; uint minDelay = DAYS; }": "pass",
+            "uint constant WAIT = 2 days; contract T is TimelockController { uint minDelay = WAIT; }": "pass",
+            "contract T is TimelockController(WAIT, p, e, a) {} uint constant WAIT = 2 days;": "pass",
+            "uint constant WAIT = 2 days; contract T is TimelockController { "
+            "uint constant WAIT = 1 hours; uint minDelay = WAIT; }": "fail",
+            "uint constant WAIT = 2 days; contract T is TimelockController { "
+            "uint WAIT; uint minDelay = WAIT; }": "unknown",
+            "contract U { uint constant WAIT = 2 days; } "
+            "contract T is TimelockController { uint minDelay = WAIT; }": "unknown",
+            "function other() pure { uint WAIT = 2 days; } "
+            "contract T is TimelockController { uint minDelay = WAIT; }": "unknown",
             "contract T is TimelockController { uint minDelay = DELAY; } contract Vesting { uint DELAY = 2 days; }": "unknown",
             "contract T { TimelockController t = new TimelockController(2 days, p, e, a); }": "pass",
             "contract T is TimelockController { uint minDelay = 2 days; "
@@ -104,6 +114,8 @@ class ReauditTests(unittest.TestCase):
             "We decided against the ML-KEM migration": "unknown",
             "We opted against the roadmap for ML-KEM.": "unknown",
             "We are migrating to post-quantum cryptography next quarter": "pass",
+            "We will be migrating to post-quantum cryptography next quarter.": "pass",
+            "We will not be migrating to post-quantum cryptography next quarter.": "unknown",
             "We rejected ML-KEM. We are migrating to post-quantum cryptography next quarter.": "pass",
             "We rejected ML-KEM.\nWe are migrating to post-quantum cryptography next quarter.": "pass",
             "We are not migrating to post-quantum cryptography next quarter": "unknown",
@@ -152,6 +164,8 @@ class ReauditTests(unittest.TestCase):
             package, = data["packages"]
             with self.subTest(version=version):
                 self.assertEqual(status(data), "pass")
+                self.assertEqual(status({**data, "packages": [{**package, "name": "ECDH"}]}), "pass")
+                self.assertEqual(status({**data, "packages": [{**package, "name": "utilities"}]}), "unknown")
                 self.assertEqual(status({**data, "spdxVersion": "SPDX-3.0"}), "unknown")
                 self.assertEqual(status({**data, "metadata": {"component": []}}), "unknown")
                 self.assertEqual(status({**data, "packages": [{**package, "filesAnalyzed": "false"}]}), "unknown")

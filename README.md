@@ -27,9 +27,17 @@ PYTHONPATH=src python3 -m syvorn_pq_check path/to/repo.zip --format sarif --outp
 PYTHONPATH=src python3 -m syvorn_pq_check path/to/repo --format cbom --output cbom.json
 ```
 
-Exit codes: `0` complete scan with no failed check, `1` at least one failed
-check, `2` input error, incomplete scan, or unknown checks when
-`--fail-on-unknown` is set.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:135adaaf9d28c781dae381c0f4e20203339560b36adce9f4794ecc17b6b929fe -->
+
+Exit codes: `0` for a complete scan with no failed checks and no unknown
+checks when `--fail-on-unknown` is set; `1` for any failed check, even if the
+scan is incomplete or has unknown checks; `2` for an input or output error,
+or, when no checks failed, an incomplete scan or unknown checks with
+`--fail-on-unknown` set.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Checks in v0.2.3
 

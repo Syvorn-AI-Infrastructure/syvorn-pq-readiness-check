@@ -61,9 +61,17 @@ syvorn-pq-check path/to/repo --format cbom --output cbom.json
 syvorn-pq-check path/to/repo --fail-on-unknown
 ```
 
-Exit codes: `0` complete scan with no failed check; `1` at least one failed
-check; `2` input error, incomplete scan, or unknown checks when
-`--fail-on-unknown` is set.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:613dbd956aac3717cfa1237c556851b1e528b23801a4a94e3040b38cc58b5d02 -->
+
+Exit codes: `0` for a complete scan with no failed checks and no unknown
+checks when `--fail-on-unknown` is set; `1` for any failed check, even if the
+scan is incomplete or has unknown checks; `2` for an input or output error,
+or, when no checks failed, an incomplete scan or unknown checks with
+`--fail-on-unknown` set.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Outputs
 
