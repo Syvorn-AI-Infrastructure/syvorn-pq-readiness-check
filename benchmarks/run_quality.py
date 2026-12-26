@@ -9,16 +9,18 @@ Gates (all must be >= 90%):
   - labeled benchmark verdict accuracy (per-check statuses)
   - fuzz invariant pass rate
   - unit test pass rate
-  - line coverage of scanner.py + cli.py during benchmark + CLI exercise
+  - line coverage of scanner.py + cli.py during benchmark, CLI exercise and unit tests
 """
 from __future__ import annotations
 
+import io
 import itertools
 import json
 import random
 import subprocess
 import sys
 import tempfile
+import unittest
 import zipfile
 from pathlib import Path
 
@@ -153,7 +155,7 @@ def adversarial_cases() -> list[dict]:
          base(classic_signature="unknown", permit_eip712="unknown",
               classical_precompiles="unknown")),
         ("fake-cbom-text", [clean, SourceFile("notes.json", '{"note": "bomFormat CycloneDX"}')], base()),
-        ("invalid-cbom-json", [clean, SourceFile("cbom.json", '{"bomFormat": "CycloneDX", ')], base()),
+        ("invalid-cbom-json", [clean, SourceFile("cbom.json", '{"bomFormat": "CycloneDX", ')], base(cbom_formal="unknown")),
         ("valid-cbom-15", [clean, SourceFile("cbom.json", json.dumps(
             {"bomFormat": "CycloneDX", "specVersion": "1.5", "components": [{"type": "cryptographic-asset", "name": "ECDSA"}]}))], base(cbom_formal="pass")),
         ("hardhat-test-key", [clean, SourceFile("hardhat.config.ts",
@@ -195,7 +197,7 @@ def adversarial_cases() -> list[dict]:
          'contract V { bytes32 public k; string public privateKey = "0x' + "f" * 64 + '"; }')],
          base(raw_agent_key="fail")),
         ("spdx-inventory", [clean, SourceFile("sbom.spdx.json", json.dumps(
-            {"spdxVersion": "SPDX-2.3", "packages": [{"name": "fixture", "SPDXID": "SPDXRef-Package-fixture"}]}))], base(cbom_formal="pass")),
+            {"spdxVersion": "SPDX-2.3", "packages": [{"name": "fixture", "SPDXID": "SPDXRef-Package-fixture"}]}))], base(cbom_formal="unknown")),
         ("multisig-2of3", [clean, SourceFile("src/P.sol", PROXY_SOL),
          SourceFile("README.md", "Upgrade admin is a 2-of-3 wallet.")],
          base(proxy_upgrade_multisig="unknown", timelock_24h="fail")),
@@ -217,9 +219,9 @@ def adversarial_cases() -> list[dict]:
          SourceFile("README.md", "We may add ERC-1271 someday.")],
          base(classic_signature="fail", replaceable_verifier="unknown")),
         ("fake-cbom-component", [clean, SourceFile("cbom.json", json.dumps(
-            {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [{"name": "x"}]}))], base()),
+            {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [{"name": "x"}]}))], base(cbom_formal="unknown")),
         ("fake-spdx", [clean, SourceFile("s.json", json.dumps(
-            {"spdxVersion": "SPDX-", "packages": [{"name": "x"}]}))], base()),
+            {"spdxVersion": "SPDX-", "packages": [{"name": "x"}]}))], base(cbom_formal="unknown")),
         ("timelock-no-proxy", [clean, SourceFile("src/T.sol",
          "contract T { TimelockController public timelock; uint256 public minDelay = 172800; }")], base()),
         ("json-mnemonic", [clean, SourceFile("a.json",
@@ -394,6 +396,10 @@ def coverage() -> dict:
     try:
         run_benchmark()
         fuzz(60)
+        regressions = unittest.TestLoader().discover(str(ROOT / "tests"))
+        transcript = io.StringIO()
+        if not unittest.TextTestRunner(stream=transcript).run(regressions).wasSuccessful():
+            raise RuntimeError(transcript.getvalue())
         # Loader / redaction / parser branches.
         scan_sources([
             SourceFile("contracts/SafeProxy.sol",
@@ -505,7 +511,6 @@ def coverage() -> dict:
                 return real_stat(self, *a, **kw)
             with mock.patch.object(Path, "stat", flaky_stat):
                 scan_path(repo)
-            import io
             from contextlib import redirect_stderr, redirect_stdout
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 cli.main([str(repo)])

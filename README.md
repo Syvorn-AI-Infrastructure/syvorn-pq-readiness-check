@@ -56,9 +56,17 @@ error or unknown checks when `--fail-on-unknown` is set.
   scanned once. Skipped/truncated content is declared in the report scope
   (`files_skipped`, `directories_skipped`, `unsupported_files`,
   `secret_files_skipped`) and downgrades absence-based passes to `unknown`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:46f51754b664e931e4ccdb90925c1d0b07f89c164a87fac95842b80a4ecb5180 -->
+
 - Caps scans at 20,000 files / 100 MB total / 8 MB and 100,000 lines per
-  file, 30,000 ZIP entries and 200,000 directory entries; ZIP traversal,
-  duplicates and zip-bomb ratios are rejected.
+  file, 30,000 ZIP entries, 64 MiB of ZIP central directory metadata, and
+  200,000 directory entries. ZIP archives over either ZIP limit are marked
+  incomplete before entries are loaded. ZIP traversal, duplicates and
+  zip-bomb ratios are rejected.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - Evidence excerpts are redacted (including full mnemonic phrases) and
   stripped of ANSI/control characters.
 - Comments, strings, tests and mocks do not count as production dependencies.

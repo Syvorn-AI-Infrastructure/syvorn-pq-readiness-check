@@ -11,18 +11,23 @@ import re
 import stat
 import unicodedata
 import zipfile
+from bisect import bisect_right
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
 from ._fileio import open_parent, same_file
+
+from ._zip_limits import BoundedZipInput, ZipMetadataLimit
 
 VERSION = "0.2.3"
 MAX_FILE_BYTES = 8_000_000
 MAX_FILES = 20_000
 MAX_TOTAL_BYTES = 100_000_000
 MAX_ZIP_ENTRIES = 30_000
+MAX_ZIP_DIRECTORY_BYTES = 64 * 1024 * 1024
 MAX_ZIP_RATIO = 200
 MAX_ENTRIES = 200_000  # directory traversal bound (paths held in memory)
 TEXT_SUFFIXES = {
@@ -264,11 +269,15 @@ def _skip_reason(name: str) -> str:
 def _load_zip(target, result: LoadResult) -> None:
     total = 0
     seen: set[str] = set()
-    with zipfile.ZipFile(target) as archive:
+    guarded = BoundedZipInput(target, MAX_ZIP_ENTRIES, MAX_ZIP_DIRECTORY_BYTES)
+    try:
+        archive = zipfile.ZipFile(guarded)
+    except ZipMetadataLimit:
+        result.truncated = True
+        return
+    guarded.checking_directory = False
+    with archive:
         infos = archive.infolist()
-        if len(infos) > MAX_ZIP_ENTRIES:
-            result.truncated = True
-            infos = infos[:MAX_ZIP_ENTRIES]
         for info in sorted(infos, key=lambda i: (_priority(i.filename), i.filename)):
             name = info.filename.replace("\\", "/")
             parts = PurePosixPath(name).parts
@@ -368,7 +377,11 @@ def _load_dir(target: Path, result: LoadResult) -> None:
     while stack:
         current = stack.pop()
         try:
-            entries = sorted(current.iterdir(), key=lambda p: p.name)
+            with os.scandir(current) as batch:
+                entries = sorted(
+                    (current / entry.name for entry in islice(batch, MAX_ENTRIES - entries_seen + 1)),
+                    key=lambda p: p.name,
+                )
         except OSError:
             result.skip("unreadable_directory")
             continue
@@ -506,7 +519,8 @@ def load_sources(target: Path) -> list[SourceFile]:
     return load_target(target).sources
 
 
-def _blank_comments_strings(text: str, hash_comments: bool, blank_strings: bool = True) -> str:
+def _blank_comments_strings(text: str, hash_comments: bool, blank_strings: bool = True,
+                            preserve_quotes: bool = False) -> str:
     """Linear-time blanking of comments/strings, preserving newlines.
 
     The previous regex blanker backtracked quadratically on repeated
@@ -527,7 +541,7 @@ def _blank_comments_strings(text: str, hash_comments: bool, blank_strings: bool 
         elif not hash_comments and c == "/" and nxt == "*":
             j = text.find("*/", i + 2)
             j = n if j == -1 else j + 2
-        elif blank_strings and c in "\"'`":
+        elif (blank_strings or preserve_quotes) and c in "\"'`":
             if hash_comments and c == "`":
                 i += 1
                 continue
@@ -535,6 +549,9 @@ def _blank_comments_strings(text: str, hash_comments: bool, blank_strings: bool 
             if hash_comments and text[i:i + 3] in ('\"\"\"', "'''"):
                 end = text.find(text[i:i + 3], i + 3)
                 j = n if end == -1 else end + 3
+                if preserve_quotes:
+                    i = j
+                    continue
                 for k in range(i, j):
                     if out[k] != "\n":
                         out[k] = " "
@@ -553,6 +570,9 @@ def _blank_comments_strings(text: str, hash_comments: bool, blank_strings: bool 
                     break
                 j += 1
             j = min(j, n)
+            if preserve_quotes:
+                i = j
+                continue
         else:
             i += 1
             continue
@@ -578,6 +598,9 @@ def _code_view(source: SourceFile) -> str:
 def _comment_view(source: SourceFile) -> str:
     """Blank comments only; ABI/interface names inside strings still count
     as a verifier/multisig/timelock surface, comment mentions do not."""
+    if source.lower.endswith((".json", ".toml", ".yaml", ".yml")):
+        return _blank_comments_strings(source.text, not source.lower.endswith(".json"),
+                                       blank_strings=False, preserve_quotes=True)
     if source._comment_cache is not None:
         return source._comment_cache
     hash_comments = source.lower.endswith((".py", ".sh", ".toml", ".yaml", ".yml"))
@@ -598,16 +621,16 @@ _CONFUSABLES = str.maketrans({
 })
 
 
-def _fold(line: str) -> str:
+def _fold(line: str, *, collapse: bool = True) -> str:
     if line.isascii():
-        return re.sub(r"\s+", " ", line.lower())
+        return re.sub(r"\s+", " ", line.lower()) if collapse else line.lower()
     line = unicodedata.normalize("NFKD", line)
     line = "".join(c for c in line if not unicodedata.combining(c))
     # Zero-width/format characters become a space, so "ignore<zw>previous"
     # folds to the two words an agent would read, not one glued token.
     line = re.sub(r"[\u200b-\u200f\ufeff\u00ad]", " ", line)
     line = line.lower().translate(_CONFUSABLES)
-    return re.sub(r"\s+", " ", line)
+    return re.sub(r"\s+", " ", line) if collapse else line
 
 
 def find(sources: Iterable[SourceFile], pattern: str, *, flags: int = re.IGNORECASE,
@@ -635,12 +658,25 @@ def find(sources: Iterable[SourceFile], pattern: str, *, flags: int = re.IGNOREC
         if not matched:
             # Single-line ABI/minified files: pattern may sit past the
             # per-line probe cap. Fall back to whole-view offsets.
-            haystack = _fold(view) if fold else view
+            line_breaks: list[int] = []
+            if fold:
+                normalized = _fold("\n".join(view.splitlines()), collapse=False)
+                removed = 0
+                for whitespace in re.finditer(r"\s+", normalized):
+                    # A match starting on the collapsed separator belongs
+                    # to its first line; the next character is after the break.
+                    line_breaks.extend([whitespace.start() + 1 - removed]
+                                       * whitespace[0].count("\n"))
+                    removed += len(whitespace[0]) - 1
+                haystack = re.sub(r"\s+", " ", normalized)
+            else:
+                haystack = view
             for match in regex.finditer(haystack):
                 if exclude_re and exclude_re.search(
                         haystack[max(0, match.start() - 200):match.end() + 200]):
                     continue
-                number = haystack.count("\n", 0, match.start()) + 1
+                number = 1 + (bisect_right(line_breaks, match.start()) if fold
+                              else haystack.count("\n", 0, match.start()))
                 excerpt = original[number - 1] if number - 1 < len(original) else ""
                 found.append(Evidence(source.path, number, _redact(excerpt)))
                 break
@@ -742,6 +778,43 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
     return delays, ambiguous
 
 
+def _nonempty_string(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _named_record(record) -> bool:
+    return isinstance(record, dict) and _nonempty_string(record.get("name"))
+
+
+def _crypto_name(name: str) -> bool:
+    return bool(re.search(
+        r"(?i)(?<![a-z0-9])(?:secp256[kr]1|ecdsa|ed25519|rsa|ml-dsa|ml-kem|slh-dsa|"
+        r"bn254|bls(?:12-381)?|sha-?\d+|keccak\d*|aes(?:-?\d+)?|chacha20|curve25519|"
+        r"p-256|openssl|libsodium)(?![a-z0-9])", name))
+
+
+def _spdx_has_crypto_inventory(data: dict) -> bool:
+    creation, packages = data.get("creationInfo"), data.get("packages")
+    return (
+        data.get("spdxVersion") in ("SPDX-2.2", "SPDX-2.3")
+        and data.get("SPDXID") == "SPDXRef-DOCUMENT"
+        and data.get("dataLicense") == "CC0-1.0"
+        and _named_record(data) and _nonempty_string(data.get("documentNamespace"))
+        and isinstance(creation, dict) and _nonempty_string(creation.get("created"))
+        and isinstance(creation.get("creators"), list) and bool(creation["creators"])
+        and all(_nonempty_string(creator) for creator in creation["creators"])
+        and isinstance(packages, list) and bool(packages)
+        and all(
+            _named_record(pkg)
+            and isinstance(pkg.get("SPDXID"), str)
+            and re.fullmatch(r"SPDXRef-[A-Za-z0-9.\-]+", pkg["SPDXID"])
+            and _nonempty_string(pkg.get("downloadLocation"))
+            for pkg in packages
+        )
+        and any(_crypto_name(pkg["name"]) for pkg in packages)
+    )
+
+
 def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> dict:
     checks: list[Check] = []
     incomplete = bool(load and load.incomplete)
@@ -783,10 +856,14 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
         permit, "EIP-712 is classical authorization; migration depends on the account/verifier design."))
 
     precompile_scope = [s for s in prod if s.is_code or s.lower.endswith((".json", ".toml", ".yaml", ".yml"))]
-    precompiles = find(precompile_scope,
-                       r"BN254|alt_bn128|BLS12|bls12-381|secp256r1|P-?256\s*(precompile|verif)|"
-                       r"0x0{39}[6789aAbB]\b|0x0{38}0100\b|ecPairing|pairing\s*\(",
-                       code_only=True)
+    precompile_pattern = (
+        r"BN254|alt_bn128|BLS12|bls12-381|secp256r1|P-?256\s*(precompile|verif)|"
+        r"0x0{39}[6789aAbB]\b|0x0{38}0100\b|ecPairing|pairing\s*\("
+    )
+    precompiles = find(prod_code, precompile_pattern, code_only=True)
+    if len(precompiles) < 8:
+        precompiles += find([s for s in precompile_scope if not s.is_code],
+                            precompile_pattern, comments_only=True, limit=8 - len(precompiles))
     checks.append(_check(
         "classical_precompiles", "Classical pairing / curve precompiles",
         "fail" if precompiles else absence(bool(precompile_scope)),
@@ -807,6 +884,9 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
         verifier_status = "unknown"
         verifier_summary = ("Verifier mentioned only in documentation; no production-code "
                             "verifier surface was verified.")
+    elif incomplete and (classic or permit):
+        verifier_status = "unknown"
+        verifier_summary = "Scan incomplete; a replaceable verifier may be outside scanned scope."
     elif classic or permit:
         verifier_status = "fail"
         verifier_summary = "Classical authorization exists without a visible replaceable verifier."
@@ -839,6 +919,8 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
         proxy_status, proxy_summary = "pass", "Proxy upgrade surface and multisig signal in production code were both found."
     elif proxy and multisig_docs:
         proxy_status, proxy_summary = "unknown", "Proxy found; multisig mentioned only in documentation, not verified in production code."
+    elif proxy and incomplete:
+        proxy_status, proxy_summary = "unknown", "Proxy found; scan incomplete and multisig unverified."
     elif proxy:
         proxy_status, proxy_summary = "fail", "Proxy upgrade surface found without a multisig signal."
     elif incomplete:
@@ -880,6 +962,9 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
     elif proxy and timelock_docs:
         tl_status, tl_summary, tl_evidence = (
             "unknown", "Upgrade surface found; timelock mentioned only in documentation.", timelock_docs)
+    elif proxy and incomplete:
+        tl_status, tl_summary, tl_evidence = (
+            "unknown", "Proxy found; scan incomplete and timelock unverified.", proxy)
     elif proxy:
         tl_status, tl_summary, tl_evidence = "fail", "Upgrade surface found without a timelock signal.", proxy
     elif incomplete:
@@ -892,49 +977,53 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
                          tl_evidence, "Declared delay is not proof of the deployed configuration."))
 
     cbom: list[Evidence] = []
+    unverified_cbom: list[Evidence] = []
     for source in prod:
         if not source.lower.endswith(".json"):
             continue
         try:
             data = json.loads(source.text)
         except (ValueError, RecursionError):
+            if re.search(r'"(?:bomFormat|spdxVersion)"\s*:', source.text):
+                unverified_cbom.append(Evidence(source.path, 1, "Inventory JSON could not be read"))
             continue
-        components = data.get("components") if isinstance(data, dict) else None
-        packages = data.get("packages") if isinstance(data, dict) else None
-        def _crypto_component(c) -> bool:
-            if not isinstance(c, dict) or not c.get("name"):
-                return False
-            if c.get("type") == "cryptographic-asset" or "cryptoProperties" in c:
-                return True
-            return bool(re.search(
-                r"(?i)secp256|ecdsa|ed25519|rsa|ml-dsa|ml-kem|slh-dsa|bn254|bls|"
-                r"sha-?\d|keccak|aes|chacha|curve25519|p-256|signature|key exchange",
-                str(c.get("name"))))
-        if isinstance(data, dict) and data.get("bomFormat") == "CycloneDX" \
-                and str(data.get("specVersion", "")) in {"1.5", "1.6", "1.7"} \
-                and isinstance(components, list) and components \
-                and all(isinstance(c, dict) and c.get("name") for c in components) \
-                and any(_crypto_component(c) for c in components):
-            cbom.append(Evidence(source.path, 1, "Valid CycloneDX CBOM structure with a cryptographic asset declared"))
-        elif isinstance(data, dict) and str(data.get("spdxVersion", "")) in {"SPDX-2.2", "SPDX-2.3", "SPDX-3.0"} \
-                and isinstance(packages, list) and packages \
-                and all(isinstance(c, dict) and c.get("name") and c.get("SPDXID") for c in packages):
-            cbom.append(Evidence(source.path, 1, "Valid SPDX inventory structure declared"))
+        if not isinstance(data, dict):
+            continue
+        if data.get("bomFormat") == "CycloneDX":
+            components = data.get("components")
+            valid = (
+                data.get("specVersion") in ("1.5", "1.6", "1.7")
+                and isinstance(components, list) and bool(components)
+                and all(_named_record(c) and _nonempty_string(c.get("type")) for c in components)
+                and any(c["type"] == "cryptographic-asset" or _crypto_name(c["name"])
+                        for c in components)
+            )
+        elif "spdxVersion" in data or source.lower.endswith(".spdx.json"):
+            valid = _spdx_has_crypto_inventory(data)
+        else:
+            continue
+        if valid:
+            cbom.append(Evidence(source.path, 1, "Inventory structure with cryptographic evidence"))
+        else:
+            unverified_cbom.append(Evidence(source.path, 1, "Inventory structure or cryptographic evidence unverified"))
     checks.append(_check(
         "cbom_formal", "Formal CBOM inventory",
-        "pass" if cbom else ("fail" if sources and not incomplete else "unknown"),
+        "pass" if cbom else ("unknown" if unverified_cbom or incomplete or not sources else "fail"),
         "A structurally valid CycloneDX/SPDX inventory file was found." if cbom else
-        ("No formal CycloneDX/SPDX inventory was found in scanned scope." if sources
-         else "No files were scanned."),
-        cbom, "A table or prose inventory is useful, but it is not a machine-readable CBOM."))
+        ("An inventory candidate could not be verified as a cryptographic inventory."
+         if unverified_cbom else "No formal CycloneDX/SPDX inventory was found in scanned scope."),
+        cbom or unverified_cbom,
+        "Checks basic inventory structure and crypto evidence; does not perform full schema validation."))
 
     pq_plan = find(prod,
-                   r"post-quantum|post quantum|ML-DSA|ML-KEM|SLH-DSA|quantum[- ](resistant|safe)|"
-                   r"PQ migration|cryptographic agility|crypto-agility",
+                   r"post-quantum|post quantum|ML-DSA|SLH-DSA|quantum[- ](resistant|safe)|"
+                   r"PQ migration|cryptographic agility|crypto-agility|"
+                   r"(?:(?:plan(?:s|ned)?|roadmap|evaluat\w*|migrat\w*|adopt\w*)\b[^.]{0,80}\bML-KEM|"
+                   r"\bML-KEM\b[^.]{0,80}\b(?:plan(?:s|ned)?|roadmap|evaluat\w*|migrat\w*|adopt\w*))",
                    fold=True,
                    exclude=(r"\b(no|not|never|without|nenhum|sem)\b[^.]{0,40}"
-                            r"(post-quantum|post quantum|pq|quantum|migration plan|plano)|"
-                            r"(post-quantum|post quantum|pq migration|quantum[- ](resistant|safe))"
+                            r"(post-quantum|post quantum|pq|quantum|ml-kem|migration plan|plano)|"
+                            r"(post-quantum|post quantum|pq migration|ml-kem|quantum[- ](resistant|safe))"
                             r"[^.]{0,60}\b(never|not|no longer|nunca|nao|não)\b[^.]{0,30}"
                             r"(happen|planned|plan|roadmap|migration|acontecer|planejad)"))
     checks.append(_check(
@@ -1090,15 +1179,7 @@ def to_sarif(report: dict) -> dict:
 
 
 def to_cbom(report: dict) -> dict:
-    # The inventory always names its subject, so a generated CBOM is a
-    # formal inventory of the scanned repository even when no classical
-    # dependency was found (an empty components list proves nothing).
     components = [{
-        "type": "cryptographic-asset",
-        "bom-ref": "syvorn:classical-signature-surface",
-        "name": "secp256k1 / ECDSA signature surface (scanned)",
-        "properties": [{"name": "syvorn:pq-readiness", "value": "see checks"}],
-    }, {
         "type": "application",
         "bom-ref": "syvorn:scanned-repository",
         "name": "scanned-repository",
@@ -1107,7 +1188,7 @@ def to_cbom(report: dict) -> dict:
     }]
     for check in report["checks"]:
         if check["id"] in {"classic_signature", "permit_eip712", "classical_precompiles"} \
-                and check["status"] == "fail":
+                and check["status"] == "fail" and check["evidence"]:
             components.append({
                 "type": "cryptographic-asset",
                 "bom-ref": f"syvorn:{check['id']}",
@@ -1119,12 +1200,15 @@ def to_cbom(report: dict) -> dict:
                                                              for e in check["evidence"])}]}},
                 "properties": [{"name": "syvorn:pq-readiness", "value": "classical-dependency-found"}],
             })
+    properties = [{"name": "syvorn:denominator", "value": report["summary"]["denominator"]}]
+    if not report.get("scope", {}).get("complete", True):
+        properties.append({"name": "syvorn:scan-complete", "value": "false"})
     return {
         "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
         "metadata": {"tools": {"components": [
             {"type": "application", "name": report["tool"], "version": report["version"]}]}},
         "components": components,
-        "properties": [{"name": "syvorn:denominator", "value": report["summary"]["denominator"]}],
+        "properties": properties,
     }
 
 

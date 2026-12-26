@@ -336,7 +336,7 @@ class TestAuditBlockersV022(unittest.TestCase):
         ]:
             report = scan_sources([SourceFile(name, body),
                                    SourceFile("a.sol", "contract A {}")])
-            self.assertEqual(by_id(report)["cbom_formal"]["status"], "fail", body)
+            self.assertEqual(by_id(report)["cbom_formal"]["status"], "unknown", body)
 
     def test_incomplete_scan_proxy_timelock_unknown_not_na(self):
         from syvorn_pq_check.scanner import LoadResult
@@ -605,4 +605,4 @@ class TestReauditBlockers(unittest.TestCase):
                  "components": [{"name": "x"}]})),
         ])
         self.assertEqual(by_id(report)["pq_plan_declared"]["status"], "unknown")
-        self.assertEqual(by_id(report)["cbom_formal"]["status"], "fail")
+        self.assertEqual(by_id(report)["cbom_formal"]["status"], "unknown")
