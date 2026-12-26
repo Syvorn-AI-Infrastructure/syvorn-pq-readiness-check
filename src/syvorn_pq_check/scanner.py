@@ -667,11 +667,23 @@ def find(sources: Iterable[SourceFile], pattern: str, *, flags: int = re.IGNOREC
         if not regex.search(_fold(view) if fold else view):
             continue
         original = source.lines
+        lines = view.splitlines()
+        sentence_exclusions = None
+        line_starts = []
+        if exclude_re:
+            sentence_lines = [_fold(line) if fold else line for line in lines]
+            sentence_context = "\n".join(sentence_lines)
+            offset = 0
+            for line in sentence_lines:
+                line_starts.append(offset)
+                offset += len(line) + 1
+            sentence_exclusions = _sentence_exclusions(sentence_context, exclude_re)
         matched = False
-        for number, line in enumerate(view.splitlines(), 1):
+        for number, line in enumerate(lines, 1):
             probe = _fold(line[:20_000]) if fold else line[:20_000]
             for match in regex.finditer(probe):
-                if exclude_re and exclude_re.search(_sentence_at(probe, match.start(), match.end())):
+                if (sentence_exclusions and _sentence_is_excluded(
+                        sentence_exclusions, line_starts[number - 1] + match.start())):
                     continue
                 matched = True
                 excerpt = original[number - 1] if number - 1 < len(original) else line
@@ -695,9 +707,12 @@ def find(sources: Iterable[SourceFile], pattern: str, *, flags: int = re.IGNOREC
                 haystack = re.sub(r"\s+", " ", normalized)
             else:
                 haystack = view
+            fallback_exclusions = (
+                sentence_exclusions if haystack == sentence_context
+                else _sentence_exclusions(haystack, exclude_re)
+            ) if exclude_re else None
             for match in regex.finditer(haystack):
-                if exclude_re and exclude_re.search(
-                        _sentence_at(haystack, match.start(), match.end())):
+                if fallback_exclusions and _sentence_is_excluded(fallback_exclusions, match.start()):
                     continue
                 number = 1 + (bisect_right(line_breaks, match.start()) if fold
                               else haystack.count("\n", 0, match.start()))
@@ -709,11 +724,19 @@ def find(sources: Iterable[SourceFile], pattern: str, *, flags: int = re.IGNOREC
     return found
 
 
-def _sentence_at(text: str, start: int, end: int) -> str:
-    left = max(text.rfind(".", 0, start), text.rfind("!", 0, start), text.rfind("?", 0, start))
-    right_candidates = (text.find(".", end), text.find("!", end), text.find("?", end))
-    right = min((position for position in right_candidates if position >= 0), default=len(text))
-    return text[left + 1:right]
+def _sentence_exclusions(text: str, exclude_re: re.Pattern) -> tuple[list[int], list[bool]]:
+    starts = [0]
+    excluded = []
+    for boundary in re.finditer(r"[.!?]+", text):
+        excluded.append(bool(exclude_re.search(text[starts[-1]:boundary.end()])))
+        starts.append(boundary.end())
+    excluded.append(bool(exclude_re.search(text[starts[-1]:])))
+    return starts, excluded
+
+
+def _sentence_is_excluded(exclusions: tuple[list[int], list[bool]], position: int) -> bool:
+    starts, excluded = exclusions
+    return excluded[bisect_right(starts, position) - 1]
 
 
 def _check(check_id: str, title: str, status: str, summary: str,
@@ -874,15 +897,18 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
             delayed_names: set[str] = set()
             declared: set[str] = set()
             candidates: list[tuple[str, int, str]] = []
-            header_line = bisect_right(newlines, start - 1) + 1
-            header_excerpt = (
-                source.lines[header_line - 1] if header_line - 1 < len(source.lines) else header
-            )
+            header_start = start - len(header)
             for constructor in _TIMELOCK_CONSTRUCTION.finditer(header):
                 tail = re.split(r"[;{}]", header[constructor.end():], maxsplit=1)[0]
                 first, separator, _ = tail.partition(",")
                 if separator:
-                    candidates.append((first, header_line, header_excerpt))
+                    argument_offset = header_start + constructor.end() + len(tail) - len(tail.lstrip())
+                    argument_line = bisect_right(newlines, argument_offset - 1) + 1
+                    argument_excerpt = (
+                        source.lines[argument_line - 1]
+                        if argument_line - 1 < len(source.lines) else header
+                    )
+                    candidates.append((first, argument_line, argument_excerpt))
                 elif constructor[1] or ")" not in first:
                     uncertain = True
             depth = 0

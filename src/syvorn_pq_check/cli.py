@@ -47,11 +47,13 @@ def _write_output(out: Path, target: Path, target_before: os.stat_result, payloa
                 if before is None:
                     try:
                         current = os.stat(out.name, dir_fd=parent, follow_symlinks=False)
+                        opened = os.fstat(fd)
+                        if stat.S_ISREG(current.st_mode) and same_file(opened, current):
+                            os.unlink(out.name, dir_fd=parent)
                     except FileNotFoundError:
                         pass
-                    else:
-                        if same_file(os.fstat(fd), current):
-                            os.unlink(out.name, dir_fd=parent)
+                    except OSError as cleanup_error:
+                        print(f"error: cannot remove incomplete output: {cleanup_error}", file=sys.stderr)
                 raise
         finally:
             os.close(fd)

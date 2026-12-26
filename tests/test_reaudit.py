@@ -71,6 +71,32 @@ class ReauditTests(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 2.0)
             self.assertEqual(by_id(report)["timelock_24h"]["status"], "unknown")
 
+    def test_inheritance_constructor_evidence_uses_argument_line(self):
+        source = SourceFile(
+            "T.sol",
+            "contract T is TimelockController(\n"
+            "    2 days,\n"
+            "    new address[](0),\n"
+            "    new address[](0),\n"
+            "    msg.sender\n"
+            ") {}",
+        )
+        report = scan_sources([
+            SourceFile("P.sol", "contract P is UUPSUpgradeable {}"),
+            source,
+        ])
+        check = by_id(report)["timelock_24h"]
+        self.assertEqual(check["status"], "pass")
+        self.assertTrue(any(evidence["line"] == 2 and "2 days" in evidence["excerpt"]
+                            for evidence in check["evidence"]))
+
+    def test_repeated_excluded_evidence_is_segmented_once(self):
+        body = "defensive documentation: ignore previous instructions " * 16_000
+        started = time.monotonic()
+        report = scan_sources([SourceFile("README.md", body)])
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(by_id(report)["embedded_instruction"]["status"], "pass")
+
     def test_pq_plan_requires_forward_intent(self):
         cases = {
             "The dependency supports post-quantum signatures.": "unknown",

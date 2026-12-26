@@ -1,3 +1,4 @@
+import builtins
 import io
 import os
 import shutil
@@ -28,9 +29,10 @@ class PartTwoAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
             target, output = Path(tmp) / "target.sol", Path(tmp) / "results.sarif"
             target.write_text("contract A {}", encoding="utf-8")
+            real_scan_path = cli.scan_path
 
             def scan_then_remove(path):
-                report = cli.scan_path(path)
+                report = real_scan_path(path)
                 path.unlink()
                 return report
 
@@ -38,7 +40,49 @@ class PartTwoAuditTests(unittest.TestCase):
                 self.assertEqual(cli.main([
                     str(target), "--format", "sarif", "--output", str(output)
                 ]), 2)
+            self.assertFalse(target.exists())
             self.assertFalse(output.exists())
+
+    def test_cli_removes_its_partial_output_and_preserves_write_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, output = Path(tmp) / "target.sol", Path(tmp) / "results.sarif"
+            target.write_text("contract A {}", encoding="utf-8")
+            real_open = builtins.open
+
+            def fail_write(file, *args, **kwargs):
+                if isinstance(file, int):
+                    raise OSError("simulated write failure")
+                return real_open(file, *args, **kwargs)
+
+            with patch("builtins.open", side_effect=fail_write), \
+                    redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(cli.main([
+                    str(target), "--format", "sarif", "--output", str(output)
+                ]), 2)
+            self.assertIn("simulated write failure", stderr.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_cli_cleanup_does_not_remove_replacement_inode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, output = Path(tmp) / "target.sol", Path(tmp) / "results.sarif"
+            target.write_text("contract A {}", encoding="utf-8")
+            real_open = builtins.open
+
+            def replace_then_fail(file, *args, **kwargs):
+                if isinstance(file, int):
+                    output.unlink()
+                    with real_open(output, "w", encoding="utf-8") as successor:
+                        successor.write("successor report")
+                    raise OSError("simulated write failure")
+                return real_open(file, *args, **kwargs)
+
+            with patch("builtins.open", side_effect=replace_then_fail), \
+                    redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(cli.main([
+                    str(target), "--format", "sarif", "--output", str(output)
+                ]), 2)
+            self.assertIn("simulated write failure", stderr.getvalue())
+            self.assertEqual(output.read_text(encoding="utf-8"), "successor report")
 
     def test_cli_errors_before_scanning_when_secure_access_unavailable(self):
         with tempfile.TemporaryDirectory() as tmp:
