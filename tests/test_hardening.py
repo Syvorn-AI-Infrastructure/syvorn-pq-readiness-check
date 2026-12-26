@@ -7,6 +7,7 @@ import unittest
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 from syvorn_pq_check import cli
@@ -383,6 +384,143 @@ class TestAuditBlockersV022(unittest.TestCase):
             self.assertEqual(by_id(report)["classic_signature"]["status"], "unknown")
             self.assertEqual(by_id(report)["raw_agent_key"]["status"], "unknown")
             self.assertGreaterEqual(report["scope"]["secret_files_skipped"], 1)
+
+    def test_hardlinks_outside_root_ignored_directory_and_single_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            ignored = repo / "node_modules"
+            ignored.mkdir(parents=True)
+            for i, secret in enumerate((root / ".env", ignored / ".env")):
+                secret.write_text(CLASSIC)
+                alias = repo / f"alias{i}.sol"
+                os.link(secret, alias)
+                single = scan_path(alias)["scope"]
+                self.assertFalse(single["complete"])
+                self.assertEqual(single["files_scanned"], 0)
+            clean = repo / "clean.sol"
+            clean.write_text(CLEAN)
+            (repo / "valid.sol").symlink_to(clean)
+            report = scan_path(repo)
+            self.assertFalse(report["scope"]["complete"])
+            self.assertEqual(report["scope"]["files_scanned"], 1)
+            self.assertEqual(by_id(report)["classic_signature"]["status"], "unknown")
+            self.assertTrue(scan_path(clean)["scope"]["complete"])
+
+    def test_hardlinked_single_zip_is_not_opened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = Path(tmp) / ".env"
+            with zipfile.ZipFile(secret, "w") as archive:
+                archive.writestr("a.sol", CLASSIC)
+            alias = Path(tmp) / "input.zip"
+            os.link(secret, alias)
+            scope = scan_path(alias)["scope"]
+            self.assertFalse(scope["complete"])
+            self.assertEqual(scope["files_scanned"], 0)
+
+    def test_source_is_validated_after_opening(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "a.sol"
+            source.write_text(CLEAN)
+            real_open = os.open
+
+            def add_link(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                if path == source.name:
+                    os.link(source, root / ".env")
+                return fd
+
+            with patch("syvorn_pq_check.scanner.os.open", side_effect=add_link):
+                scope = scan_path(source)["scope"]
+            self.assertFalse(scope["complete"])
+            self.assertEqual(scope["files_scanned"], 0)
+            self.assertTrue((root / ".env").exists())
+
+    def test_cli_refuses_linked_parent_target_and_output(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
+            root = Path(tmp)
+            target = root / "a.sol"
+            target.write_text(CLEAN)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            linked_dir = root / "linked"
+            linked_dir.symlink_to(real_dir, target_is_directory=True)
+            alias = root / "alias.txt"
+            os.link(target, alias)
+            self.assertEqual(cli.main([str(target), "--output", str(alias)]), 2)
+            alias.unlink()
+            self.assertEqual(cli.main([str(target), "--output", str(target)]), 2)
+            self.assertEqual(cli.main([str(target), "--output", str(linked_dir / "out")]), 2)
+            self.assertFalse((real_dir / "out").exists())
+            self.assertEqual(target.read_text(), CLEAN)
+
+    def test_cli_revalidates_output_before_truncating(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
+            root = Path(tmp)
+            target, out, moved = (root / name for name in ("a.sol", "out", "moved"))
+            target.write_text(CLEAN)
+            out.write_text("original report")
+            real_open = os.open
+
+            def swap_after_open(path, flags, *args, **kwargs):
+                fd = real_open(path, flags, *args, **kwargs)
+                if path == out.name and flags & os.O_WRONLY:
+                    out.rename(moved)
+                    out.symlink_to(target)
+                return fd
+
+            with patch("syvorn_pq_check.cli.os.open", side_effect=swap_after_open):
+                self.assertEqual(cli.main([str(target), "--output", str(out)]), 2)
+            self.assertEqual(target.read_text(), CLEAN)
+            self.assertEqual(moved.read_text(), "original report")
+
+    def test_cli_refuses_scanned_inode_moved_to_output(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
+            target, out = Path(tmp) / "a.sol", Path(tmp) / "out.txt"
+            target.write_text(CLEAN)
+
+            def scan_then_move(path):
+                report = scan_path(path)
+                path.rename(out)
+                path.write_text(CLASSIC)
+                return report
+
+            with patch("syvorn_pq_check.cli.scan_path", side_effect=scan_then_move):
+                self.assertEqual(cli.main([str(target), "--output", str(out)]), 2)
+            self.assertEqual(out.read_text(), CLEAN)
+
+    def test_cli_replaces_contents_of_regular_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target, out = root / "a.sol", root / "out.json"
+            target.write_text(CLEAN)
+            out.write_text("old " * 10_000)
+            self.assertIn(cli.main([str(target), "--format", "json", "--output", str(out)]), (0, 1))
+            self.assertEqual(json.loads(out.read_text()), scan_path(target))
+
+    def test_delays_use_bound_code_values_only(self):
+        cases = {
+            'uint minDelay; // minDelay = 2 days;': "unknown",
+            'uint minDelay; /* minDelay = 2 days; */': "unknown",
+            'uint minDelay; string example = "minDelay = 2 days;";': "unknown",
+            'uint minDelay = DELAY; /* uint DELAY = 2 days; */': "unknown",
+            'uint minDelay = 0; // minDelay = 2 days;': "fail",
+            'uint minDelay = 0; uint unrelated = 2 days;': "fail",
+            'uint minDelay = 42;': "fail",
+            'uint minDelay = 2 days; uint executionDelay = 0;': "unknown",
+            'uint DELAY = 2 days; uint DELAY = 0; uint minDelay = DELAY;': "unknown",
+            'uint constant DAYS = 2; uint minDelay = DAYS;': "pass",
+            'uint minDelay = 24 * 60 * 60;': "pass",
+            'uint UPGRADE_TIMELOCK_DELAY = 2 days;': "pass",
+        }
+        for code, expected in cases.items():
+            with self.subTest(code=code):
+                report = scan_sources([
+                    SourceFile("P.sol", "contract P is UUPSUpgradeable {}"),
+                    SourceFile("T.sol", f"contract T {{ {code} }}"),
+                ])
+                self.assertEqual(by_id(report)["timelock_24h"]["status"], expected)
 
     def test_single_file_symlink_to_env_not_read(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -6,12 +6,17 @@ reads environment files. Findings are triage evidence, not an audit verdict.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import unicodedata
 import zipfile
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterable
+
+from ._fileio import open_parent, same_file
 
 VERSION = "0.2.3"
 MAX_FILE_BYTES = 8_000_000
@@ -256,7 +261,7 @@ def _skip_reason(name: str) -> str:
     return "oversize_file"
 
 
-def _load_zip(target: Path, result: LoadResult) -> None:
+def _load_zip(target, result: LoadResult) -> None:
     total = 0
     seen: set[str] = set()
     with zipfile.ZipFile(target) as archive:
@@ -329,14 +334,37 @@ def _priority(path: str) -> int:
     return 3
 
 
+@contextmanager
+def _open_source(path: Path, result: LoadResult):
+    """Validate the selected inode before returning a readable handle."""
+    with open_parent(path) as parent:
+        before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError("source is not a regular file")
+        if before.st_nlink != 1:
+            result.skip("secret_file_not_read")
+            yield None
+            return
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=parent)
+        with os.fdopen(fd, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not same_file(before, opened):
+                raise OSError("source changed while opening")
+            if opened.st_nlink != 1:
+                result.skip("secret_file_not_read")
+                yield None
+                return
+            yield handle, opened.st_size
+
+
 def _load_dir(target: Path, result: LoadResult) -> None:
     total = 0
-    stack = [target]
+    stack = [target.resolve()]
     pending: list[Path] = []
     seen_resolved: set[Path] = set()
-    secret_inodes: set[tuple[int, int]] = set()
     entries_seen = 0
-    root_resolved = target.resolve()
+    root_resolved = stack[0]
     while stack:
         current = stack.pop()
         try:
@@ -391,52 +419,34 @@ def _load_dir(target: Path, result: LoadResult) -> None:
                 continue
             if not _is_text_name(path.name):
                 _note_non_text(result, path.name)
-                if SECRET_NAME_RE.search(path.name.lower()):
-                    try:
-                        st = path.stat()
-                        secret_inodes.add((st.st_dev, st.st_ino))
-                    except OSError:
-                        pass
                 continue
             pending.append(path)
     pending.sort(key=lambda q: (_priority(str(q)), str(q)))
     for path in pending:
-        try:
-            resolved = path.resolve()
-        except (OSError, RuntimeError):
-            result.skip("unreadable_file")
-            continue
-        if resolved in seen_resolved:
+        if path in seen_resolved:
             continue  # symlink + real path: scan the content once
-        seen_resolved.add(resolved)
+        seen_resolved.add(path)
+        rel = path.relative_to(root_resolved)
         try:
-            rel = path.relative_to(target)
-        except ValueError:
-            rel = Path(path.name)
-        try:
-            stat = path.stat()
-            size = stat.st_size
-        except OSError:
-            result.skip("unreadable_file")
-            continue
-        if (stat.st_dev, stat.st_ino) in secret_inodes:
-            # Hardlink with a clean name to a secret-named file: never read.
-            result.skip("secret_file_not_read")
-            continue
-        if size > MAX_FILE_BYTES:
-            result.skip(_skip_reason(path.name))
-            continue
-        if len(result.sources) >= MAX_FILES or total + size > MAX_TOTAL_BYTES:
-            result.truncated = True
-            continue
-        try:
-            with path.open("rb") as handle:
-                raw = handle.read(MAX_FILE_BYTES + 1)
+            with _open_source(path, result) as source:
+                if source is None:
+                    continue
+                handle, size = source
+                if size > MAX_FILE_BYTES:
+                    result.skip(_skip_reason(path.name))
+                    continue
+                if len(result.sources) >= MAX_FILES or total + size > MAX_TOTAL_BYTES:
+                    result.truncated = True
+                    continue
+                raw = handle.read(min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - total) + 1)
         except OSError:
             result.skip("unreadable_file")
             continue
         if len(raw) > MAX_FILE_BYTES:
             result.skip("oversize_file")
+            continue
+        if total + len(raw) > MAX_TOTAL_BYTES:
+            result.truncated = True
             continue
         text = _decode(raw)
         if text is None:
@@ -449,23 +459,36 @@ def _load_dir(target: Path, result: LoadResult) -> None:
 
 def load_target(target: Path) -> LoadResult:
     result = LoadResult()
-    if target.is_file() and target.suffix.lower() == ".zip":
-        _load_zip(target, result)
-        return result
     if target.is_file():
-        # A clean-named symlink to .env/credentials is still a secret file.
-        if not _is_text_name(target.name) or not _is_text_name(target.resolve().name):
-            result.skip("unsupported_or_secret_file")
-            result.secret_files_skipped += 1
-            return result
+        is_zip = target.suffix.lower() == ".zip"
         try:
-            if target.stat().st_size > MAX_FILE_BYTES:
-                result.skip("oversize_file")
+            resolved = target.resolve(strict=True)
+            # Check both names before following an explicitly selected file.
+            if is_zip:
+                allowed = (resolved.suffix.lower() == ".zip"
+                           or not SECRET_NAME_RE.search(resolved.name))
+            else:
+                allowed = _is_text_name(target.name) and _is_text_name(resolved.name)
+            if not allowed:
+                result.skip("unsupported_or_secret_file")
+                result.secret_files_skipped += 1
                 return result
-            with target.open("rb") as handle:
+            with _open_source(resolved, result) as source:
+                if source is None:
+                    return result
+                handle, size = source
+                if is_zip:
+                    _load_zip(handle, result)
+                    return result
+                if size > MAX_FILE_BYTES:
+                    result.skip("oversize_file")
+                    return result
                 raw = handle.read(MAX_FILE_BYTES + 1)
         except OSError:
             result.skip("unreadable_file")
+            return result
+        if len(raw) > MAX_FILE_BYTES:
+            result.skip("oversize_file")
             return result
         text = _decode(raw)
         if text is None:
@@ -646,71 +669,77 @@ def _safe_int(digits: str) -> int | None:
     return int(digits)
 
 
-def _parse_delays(sources: list[SourceFile]) -> list[tuple[int, Evidence]]:
-    """Delays declared in a timelock context only.
+_TIMELOCK_CONTEXT = re.compile(
+    r"TimelockController|(?<![A-Za-z])timelock(?![A-Za-z])|min_?delay|execution_?delay",
+    re.I,
+)
+_DELAY_NAME = re.compile(
+    r"(?:upgrade_)?timelock(?:_?delay)?|(?:min_?|execution_?)?delay", re.I,
+)
+_ASSIGNMENT = re.compile(r"\b([A-Za-z_]\w*)[ \t]*[:=](?!=)([^;{}\n]*)")
+_DELAY_VALUE = re.compile(
+    r"(\d[\d_]*)(?:\s*(seconds?|minutes?|hours?|days?|weeks?|[smhdw])"
+    r"|\s*\*\s*(\d[\d_]*)(?:\s*\*\s*(\d[\d_]*))?)?", re.I,
+)
+_SHORT_DELAY_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
 
-    A generic ``delay = 5 days`` (e.g. AccessControl default-admin delay,
-    vesting, cooldown) is not an upgrade timelock. Generic delay lines count
-    only in a file that itself signals a timelock; ``minDelay`` /
-    ``executionDelay`` / a line naming the timelock always count.
-    """
+
+def _delay_value(expression: str, name: str = "") -> int | None:
+    match = _DELAY_VALUE.fullmatch(expression.strip())
+    if not match:
+        return None
+    digits, unit, *factors = match.groups()
+    value = _safe_int(digits)
+    if value is None:
+        return None
+    if unit:
+        unit = unit.lower()
+        return value * (_SHORT_DELAY_UNITS if len(unit) == 1 else _DELAY_UNITS)[unit]
+    if factors[0]:
+        for factor in filter(None, factors):
+            multiplier = _safe_int(factor)
+            if multiplier is None:
+                return None
+            value *= multiplier
+    elif name.upper().endswith(("DAYS", "_DAY")):
+        value *= 86_400
+    elif name.upper().endswith(("HOURS", "_HOUR")):
+        value *= 3_600
+    return value
+
+
+def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]], bool]:
+    """Read simple values bound to a timelock name in code."""
     delays: list[tuple[int, Evidence]] = []
+    ambiguous = False
     for source in sources:
         if source.is_fixture:
             continue
-        code = _code_view(source) if source.is_code else source.text
-        file_has_timelock = bool(re.search(
-            r"(?i)TimelockController|(?<![A-Za-z])timelock(?![A-Za-z])|min_?delay|execution_?delay", code))
-        if not file_has_timelock:
-            continue  # specific and generic delay lines both require it
-        # Simple named constants, for `minDelay = DELAY;` / `DAYS = 2`.
-        constants: dict[str, int] = {}
-        for line in source.lines:
-            m = re.search(r"\b([A-Za-z_]\w*)\s*=\s*(\d[\d_]*)\s*"
-                          r"(seconds?|minutes?|hours?|days?|weeks?)?\b", line)
-            if m and _safe_int(m.group(2)) is not None:
-                value = _safe_int(m.group(2))
-                if m.group(3):
-                    value *= _DELAY_UNITS[m.group(3).lower()]
-                elif m.group(1).upper().endswith(("DAYS", "_DAY")):
-                    value *= 86_400
-                elif m.group(1).upper().endswith(("HOURS", "_HOUR")):
-                    value *= 3_600
-                constants[m.group(1)] = value
-        for number, line in enumerate(source.lines, 1):
+        code = _code_view(source)
+        if not _TIMELOCK_CONTEXT.search(code):
+            continue
+        constants: dict[str, set[int | None]] = {}
+        candidates: list[tuple[str, int, str]] = []
+        for number, line in enumerate(code.splitlines(), 1):
             line = line[:20_000]
-            if re.search(r"(?i)default_?admin|admin_?rules|vesting|cooldown|"
-                         r"epoch|unbonding|withdrawal_?delay", line):
-                continue
-            specific = re.search(r"(?i)TimelockController|(?<![A-Za-z])timelock(?![A-Za-z])|min_?delay|execution_?delay", line)
-            generic = re.search(r"(?i)(?<![A-Za-z0-9_])delay\s*[:=]", line)
-            if not specific and not (generic and file_has_timelock):
-                continue
-            value: int | None = None
-            unit_match = re.search(r"(\d[\d_]*)\s*(seconds?|minutes?|hours?|days?|weeks?)\b", line, re.I)
-            if not unit_match:
-                short = re.search(r"[:=]\s*(\d{1,18})\s*([smhdw])\b", line)
-                if short:
-                    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[short.group(2)]
-                    delays.append(((_safe_int(short.group(1)) or 0) * mult,
-                                   Evidence(source.path, number, _redact(line))))
-                    continue
-            expr_match = re.search(r"(\d[\d_]*)\s*\*\s*(\d[\d_]*)(?:\s*\*\s*(\d[\d_]*))?", line)
-            plain_match = re.search(r"[:=(,]\s*(\d[\d_]{2,})\b", line)
-            const_match = re.search(r"[:=]\s*([A-Za-z_]\w*)\s*[;,)]", line)
-            if unit_match and _safe_int(unit_match.group(1)) is not None:
-                value = _safe_int(unit_match.group(1)) * _DELAY_UNITS[unit_match.group(2).lower()]
-            elif expr_match and all(_safe_int(g) is not None for g in expr_match.groups() if g):
-                value = _safe_int(expr_match.group(1)) * _safe_int(expr_match.group(2))
-                if expr_match.group(3):
-                    value *= _safe_int(expr_match.group(3))
-            elif plain_match and _safe_int(plain_match.group(1)) is not None:
-                value = _safe_int(plain_match.group(1))
-            elif const_match and const_match.group(1) in constants:
-                value = constants[const_match.group(1)]
+            for name, expression in _ASSIGNMENT.findall(line):
+                constants.setdefault(name, set()).add(_delay_value(expression, name))
+                if _DELAY_NAME.fullmatch(name):
+                    candidates.append((expression, number, line))
+            for expression in re.findall(r"\bTimelockController\s*\(([^,();]+)[,)]", line, re.I):
+                candidates.append((expression, number, line))
+        for expression, number, line in candidates:
+            value = _delay_value(expression)
+            evidence = Evidence(source.path, number, _redact(line))
             if value is not None:
-                delays.append((value, Evidence(source.path, number, _redact(line))))
-    return delays
+                delays.append((value, evidence))
+            else:
+                values = constants.get(expression.strip(), set())
+                if len(values) > 1:
+                    ambiguous = True
+                elif values and None not in values:
+                    delays.append((next(iter(values)), evidence))
+    return delays, ambiguous
 
 
 def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> dict:
@@ -824,7 +853,7 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
     timelock = find(prod_code, _tl_pat, comments_only=True)
     timelock_docs = [] if timelock else find(
         [s for s in prod if not s.is_code], _tl_pat)
-    delays = _parse_delays(prod_code)
+    delays, ambiguous_delay = _parse_delays(prod_code)
     long_delays = [d for d in delays if d[0] >= 86_400]
     short_delays = [d for d in delays if d[0] < 86_400]
     if not sources:
@@ -833,6 +862,10 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
         # A timelock with no upgrade surface is not an upgrade control.
         tl_status, tl_summary, tl_evidence = (
             "not_applicable", "No upgrade surface requiring a timelock was found.", [])
+    elif timelock and (ambiguous_delay or (long_delays and short_delays)):
+        tl_status, tl_summary, tl_evidence = (
+            "unknown", "Conflicting timelock delays could not be associated with the upgrade surface.",
+            timelock + [d[1] for d in delays])
     elif timelock and long_delays:
         tl_status = "pass"
         tl_summary = "Timelock with a declared delay of at least 24 hours was found."
