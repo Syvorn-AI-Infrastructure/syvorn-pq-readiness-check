@@ -514,7 +514,7 @@ class TestAuditBlockersV022(unittest.TestCase):
             with self.subTest(code=code):
                 report = scan_sources([
                     SourceFile("P.sol", "contract P is UUPSUpgradeable {}"),
-                    SourceFile("T.sol", f"contract T {{ {code} }}"),
+                    SourceFile("T.sol", f"contract T {{ TimelockController controller; {code} }}"),
                 ])
                 self.assertEqual(by_id(report)["timelock_24h"]["status"], expected)
 

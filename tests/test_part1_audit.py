@@ -154,7 +154,7 @@ class PartOneAuditTests(unittest.TestCase):
             for name in ("replaceable_verifier", "proxy_upgrade_multisig", "timelock_24h"):
                 self.assertEqual(checks[name]["status"], "unknown" if incomplete else "fail", name)
             self.assertEqual(checks["classic_signature"]["status"], "fail")
-        sources.append(scanner.SourceFile("T.sol", "contract T { uint minDelay = 0; }"))
+        sources.append(scanner.SourceFile("T.sol", "contract T is TimelockController { uint minDelay = 0; }"))
         report = scanner.scan_sources(sources, scanner.LoadResult(sources=sources, truncated=True))
         self.assertEqual(by_id(report)["timelock_24h"]["status"], "fail")
 

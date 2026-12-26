@@ -13,24 +13,36 @@ from syvorn_pq_check.scanner import SourceFile
 class ReauditTests(unittest.TestCase):
     def test_only_associated_upgrade_delays_can_verify(self):
         cases = {
+            "contract Staking { uint minDelay = 2 days; }": "unknown",
+            "contract Staking { uint minDelay = 2 days; "
+            "function unrelated() external { TimelockController t; } }": "unknown",
+            "contract Staking { uint minDelay = 2 days; /* TimelockController t; */ }": "unknown",
+            "contract Staking { uint minDelay = 2 days; } "
+            "contract Governance { TimelockController t; }": "unknown",
+            "contract Governance { TimelockController t; uint minDelay = config.delay(); } "
+            "contract Staking { uint minDelay = 3 days; }": "unknown",
+            "contract Governance { TimelockController t; uint minDelay = 2 days; } "
+            "contract Staking { uint minDelay = 0; }": "pass",
+            "contract Governance is TimelockController { uint minDelay = 2 days; "
+            "uint executionDelay = 3 days; }": "unknown",
             "contract Vesting { uint minDelay = 2 days; }": "unknown",
             "contract T { TimelockController t; uint delay = 2 days; }": "unknown",
             "contract T { TimelockController t; uint vestingDelay = 2 days; }": "unknown",
             "contract Timelock { uint delay = 2 days; }": "pass",
             "contract Timelock { function vest() external { uint delay = 2 days; } }": "unknown",
-            "contract T { uint minDelay; constructor() { minDelay = 2 days; } }": "pass",
-            "contract T { uint minDelay = 2 days; uint executionDelay = config.delay(); }": "unknown",
-            "contract T { uint minDelay = 2 days; uint executionDelay; }": "unknown",
-            "contract T { uint minDelay = 2 days; constructor() { minDelay = config.delay(); } }": "unknown",
-            "contract T { uint minDelay = 2 days; uint executionDelay = 2; }": "unknown",
-            "contract T { uint minDelay = 2 days; /* executionDelay = config.delay(); */ }": "pass",
-            "contract T { uint constant DAYS = 2; uint minDelay = DAYS; }": "fail",
-            "contract T { uint constant DAYS = 2 days; uint minDelay = DAYS; }": "pass",
-            "contract T { uint minDelay = DELAY; } contract Vesting { uint DELAY = 2 days; }": "unknown",
+            "contract T is TimelockController { uint minDelay; constructor() { minDelay = 2 days; } }": "pass",
+            "contract T is TimelockController { uint minDelay = 2 days; uint executionDelay = config.delay(); }": "unknown",
+            "contract T is TimelockController { uint minDelay = 2 days; uint executionDelay; }": "unknown",
+            "contract T is TimelockController { uint minDelay = 2 days; constructor() { minDelay = config.delay(); } }": "unknown",
+            "contract T is TimelockController { uint minDelay = 2 days; uint executionDelay = 2; }": "unknown",
+            "contract T is TimelockController { uint minDelay = 2 days; /* executionDelay = config.delay(); */ }": "pass",
+            "contract T is TimelockController { uint constant DAYS = 2; uint minDelay = DAYS; }": "fail",
+            "contract T is TimelockController { uint constant DAYS = 2 days; uint minDelay = DAYS; }": "pass",
+            "contract T is TimelockController { uint minDelay = DELAY; } contract Vesting { uint DELAY = 2 days; }": "unknown",
             "contract T { TimelockController t = new TimelockController(2 days, p, e, a); }": "pass",
-            "contract T { uint minDelay = 2 days; "
+            "contract T is TimelockController { uint minDelay = 2 days; "
             "TimelockController t = new TimelockController(config.offset(), p, e, a); }": "unknown",
-            "contract T { uint minDelay = 2 days; } contract U { uint executionDelay = config.delay(); }": "unknown",
+            "contract T is TimelockController { uint minDelay = 2 days; } contract U is TimelockController { uint executionDelay = config.delay(); }": "unknown",
         }
         for code, expected in cases.items():
             with self.subTest(code=code):
@@ -41,6 +53,10 @@ class ReauditTests(unittest.TestCase):
         cases = {
             "The dependency supports post-quantum signatures.": "unknown",
             "This tool supports ML-KEM.": "unknown",
+            "We decided against the ML-KEM migration": "unknown",
+            "We opted against the roadmap for ML-KEM.": "unknown",
+            "We are migrating to post-quantum cryptography next quarter": "pass",
+            "We are not migrating to post-quantum cryptography next quarter": "unknown",
             "We evaluated ML-KEM and rejected it.": "unknown",
             "Rejected proposal: evaluate ML-KEM.": "unknown",
             "Post-quantum support was evaluated and discarded.": "unknown",
@@ -62,10 +78,39 @@ class ReauditTests(unittest.TestCase):
             )
             data = json.loads(fixture.read_text(encoding="utf-8"))
             for metadata, expected in [({}, "pass"), (True, "unknown"), ([], "unknown"),
-                                       ("text", "unknown"), (None, "unknown")]:
+                                       ("text", "unknown"), (None, "unknown"),
+                                       ({"component": {"type": "application", "name": "fixture"}}, "pass"),
+                                       ({"component": []}, "unknown"),
+                                       ({"component": {"type": "application"}}, "unknown"),
+                                       ({"component": {"type": "application", "name": 12}}, "unknown"),
+                                       ({"component": {"type": "application", "name": "fixture",
+                                                       "components": [{"type": "library"}]}}, "unknown")]:
                 with self.subTest(version=version, metadata=metadata):
                     source = SourceFile("cbom.json", json.dumps({**data, "metadata": metadata}))
                     self.assertEqual(by_id(scan_sources([source]))["cbom_formal"]["status"], expected)
+
+    def test_inventory_versions_and_nested_fields(self):
+        import json
+
+        def status(data):
+            source = SourceFile("cbom.json", json.dumps(data))
+            return by_id(scan_sources([source]))["cbom_formal"]["status"]
+
+        for version in ("2.2", "2.3"):
+            path = ROOT / f"tests/fixtures/cbom/spdx-{version}.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            package, = data["packages"]
+            with self.subTest(version=version):
+                self.assertEqual(status(data), "pass")
+                self.assertEqual(status({**data, "spdxVersion": "SPDX-3.0"}), "unknown")
+                self.assertEqual(status({**data, "metadata": {"component": []}}), "unknown")
+                self.assertEqual(status({**data, "packages": [{**package, "filesAnalyzed": "false"}]}), "unknown")
+                self.assertEqual(status({k: v for k, v in data.items() if k != "creationInfo"}), "unknown")
+        data = json.loads((ROOT / "examples/migration-ready/cbom.json").read_text(encoding="utf-8"))
+        component, = data["components"]
+        self.assertEqual(status({**data, "specVersion": "1.8"}), "unknown")
+        self.assertEqual(status({**data, "components": [{**component, "components": [{"type": "library"}]}]}),
+                         "unknown")
 
     def test_path_api_requires_same_capabilities_as_cli(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -747,6 +747,10 @@ _NON_UPGRADE_DELAY = re.compile(
     r"vesting|cooldown|default_?admin|admin_?rules|withdrawal|unbonding|epoch", re.I,
 )
 _SCOPED_TIMELOCK = re.compile(r"(?:upgrade_?)?timelock(?:controller)?", re.I)
+_CONTROLLER_TYPE = re.compile(
+    r"\bTimelockController\s+[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*\s*[=;]",
+)
+_CONTROLLER_BASE = re.compile(r"\bis\b[^{}]*\bTimelockController\b")
 _DELAY_DECLARATION = re.compile(
     r"\bu?int\d*\s+(?:(?:public|private|internal|external|constant|immutable)\s+)*([A-Za-z_]\w*)\s*;",
     re.I,
@@ -756,23 +760,38 @@ _TIMELOCK_CONSTRUCTION = re.compile(r"\b(?:(new)\s+)?TimelockController\s*\(", r
 
 def _delay_scopes(code: str):
     """Keep declarations in their own Solidity contract or library."""
-    scope, start, outside, depth = None, 0, 0, 0
+    scope, header, start, outside, depth = None, "", 0, 0, 0
     for token in _SOLIDITY_SCOPE.finditer(code):
         if depth == 0 and token.group(1):
             if token.start() > outside:
-                yield None, outside, token.start()
-            scope, start, depth = token.group(1), token.end(), 1
+                yield None, "", outside, token.start()
+            scope, header, start, depth = token[1], token[0], token.end(), 1
         elif depth and token[0].endswith("{"):
             depth += 1
         elif depth and token[0] == "}":
             depth -= 1
             if depth == 0:
-                yield scope, start, token.start()
+                yield scope, header, start, token.start()
                 outside = token.end()
     if depth:
-        yield scope, start, len(code)
+        yield scope, header, start, len(code)
     elif outside < len(code):
-        yield None, outside, len(code)
+        yield None, "", outside, len(code)
+
+
+def _has_controller_declaration(body: str) -> bool:
+    """Look for a typed controller at contract scope, not in a local block."""
+    start, depth = 0, 0
+    for brace in re.finditer(r"[{}]", body):
+        if depth == 0 and _CONTROLLER_TYPE.search(body, start, brace.start()):
+            return True
+        if brace[0] == "{":
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                start = brace.end()
+    return depth == 0 and bool(_CONTROLLER_TYPE.search(body, start))
 
 
 def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]], bool]:
@@ -786,22 +805,32 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
         if not _TIMELOCK_CONTEXT.search(code):
             continue
         newlines = [match.start() for match in re.finditer("\n", code)]
-        for scope, start, stop in _delay_scopes(code):
+        for scope, header, start, stop in _delay_scopes(code):
             if (scope and _NON_UPGRADE_DELAY.search(scope)) or _NON_UPGRADE_DELAY.search(
                     PurePosixPath(source.path).stem):
                 continue
             named_timelock = bool(scope and _SCOPED_TIMELOCK.fullmatch(scope))
+            body = code[start:stop]
+            has_controller = bool(
+                scope and (_CONTROLLER_BASE.search(header) or _has_controller_declaration(body))
+            )
 
             def is_delay(name):
-                return bool(_DELAY_NAME.fullmatch(name) and (
-                    name.lower() != "delay" or named_timelock))
+                if not _DELAY_NAME.fullmatch(name):
+                    return False
+                normalized = name.lower().replace("_", "")
+                if normalized == "delay":
+                    return named_timelock
+                if normalized in {"mindelay", "executiondelay"}:
+                    return named_timelock or has_controller
+                return True
 
             assignments: dict[str, set[int | None]] = {}
             delayed_names: set[str] = set()
             declared: set[str] = set()
             candidates: list[tuple[str, int, str]] = []
             depth = 0
-            for number, line in enumerate(code[start:stop].splitlines(), bisect_right(newlines, start - 1) + 1):
+            for number, line in enumerate(body.splitlines(), bisect_right(newlines, start - 1) + 1):
                 if len(line) > 20_000:
                     uncertain = True
                     depth += line.count("{") - line.count("}")
@@ -901,15 +930,37 @@ def _cdx_component_supported(component, spec_version: str) -> bool:
     return True
 
 
+def _cdx_components_supported(components: list, spec_version: str) -> bool:
+    """Check the same component fields throughout the declared tree."""
+    pending = components.copy()
+    while pending:
+        component = pending.pop()
+        if not _cdx_component_supported(component, spec_version):
+            return False
+        if "components" in component:
+            children = component["components"]
+            if not isinstance(children, list):
+                return False
+            pending.extend(children)
+    return True
+
+
+def _cdx_metadata_supported(metadata, spec_version: str) -> bool:
+    return isinstance(metadata, dict) and (
+        "component" not in metadata
+        or _cdx_components_supported([metadata["component"]], spec_version)
+    )
+
+
 def _cdx_has_crypto_inventory(data: dict) -> bool:
     spec_version, components = data.get("specVersion"), data.get("components")
     revision = data.get("version", 1)
     return (
         spec_version in ("1.5", "1.6", "1.7")
         and type(revision) is int and revision >= 1
-        and ("metadata" not in data or isinstance(data["metadata"], dict))
+        and ("metadata" not in data or _cdx_metadata_supported(data["metadata"], spec_version))
         and isinstance(components, list) and bool(components)
-        and all(_cdx_component_supported(c, spec_version) for c in components)
+        and _cdx_components_supported(components, spec_version)
         and any(c["type"] == "cryptographic-asset" or _crypto_name(c["name"]) for c in components)
     )
 
@@ -918,6 +969,7 @@ def _spdx_has_crypto_inventory(data: dict) -> bool:
     creation, packages = data.get("creationInfo"), data.get("packages")
     return (
         data.get("spdxVersion") in ("SPDX-2.2", "SPDX-2.3")
+        and "metadata" not in data  # Not a field in supported SPDX versions.
         and data.get("SPDXID") == "SPDXRef-DOCUMENT"
         and data.get("dataLicense") == "CC0-1.0"
         and _named_record(data) and _nonempty_string(data.get("documentNamespace"))
@@ -930,6 +982,7 @@ def _spdx_has_crypto_inventory(data: dict) -> bool:
             and isinstance(pkg.get("SPDXID"), str)
             and re.fullmatch(r"SPDXRef-[A-Za-z0-9.\-]+", pkg["SPDXID"])
             and _nonempty_string(pkg.get("downloadLocation"))
+            and ("filesAnalyzed" not in pkg or isinstance(pkg["filesAnalyzed"], bool))
             and all(key not in pkg or isinstance(pkg[key], str) for key in (
                 "licenseDeclared", "licenseConcluded", "copyrightText",
             ))
@@ -1071,7 +1124,7 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
         # A timelock with no upgrade surface is not an upgrade control.
         tl_status, tl_summary, tl_evidence = (
             "not_applicable", "No upgrade surface requiring a timelock was found.", [])
-    elif timelock and (ambiguous_delay or (long_delays and short_delays)):
+    elif timelock and (ambiguous_delay or len({value for value, _ in delays}) > 1):
         tl_status, tl_summary, tl_evidence = (
             "unknown", "A relevant timelock delay is unresolved or conflicts with another declared value.",
             timelock + [d[1] for d in delays])
@@ -1138,13 +1191,14 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
     pq_topic = (r"post[- ]quantum|ml-dsa|ml-kem|slh-dsa|quantum[- ](?:resistant|safe)|"
                 r"pq migration|cryptographic agility|crypto-agility")
     plan_signal = (r"plans?|planned|planning|roadmap|will\s+(?:evaluat\w*|adopt\w*|migrat\w*|"
-                   r"deploy\w*|implement\w*|integrat\w*)|evaluat(?:e|ing)\b")
+                   r"deploy\w*|implement\w*|integrat\w*)|(?:am|is|are)\s+migrating|evaluat(?:e|ing)\b")
     pq_plan = find(
         prod,
         rf"\b(?:{pq_topic})\b[^.!?]{{0,120}}\b(?:{plan_signal})\b|"
         rf"\b(?:{plan_signal})\b[^.!?]{{0,120}}\b(?:{pq_topic})\b",
         fold=True,
-        exclude=(r"\b(no|not|never|without|nenhum|sem|nunca|nao|rejected|discarded|abandoned|shelved)\b[^.!?]{0,100}"
+        exclude=(r"\b(no|not|never|without|nenhum|sem|nunca|nao|rejected|discarded|abandoned|shelved|"
+                 r"decided against|opted against)\b[^.!?]{0,100}"
                  rf"\b(?:{pq_topic}|{plan_signal})\b|"
                  rf"\b(?:{pq_topic}|{plan_signal})\b[^.!?]{{0,100}}"
                  r"\b(never|rejected|discarded|abandoned|ruled out|shelved|cancelled|canceled|"
