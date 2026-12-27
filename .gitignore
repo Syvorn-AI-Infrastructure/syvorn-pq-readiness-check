@@ -1,3 +1,8 @@
 __pycache__/
 *.pyc
 benchmarks/quality-results.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
