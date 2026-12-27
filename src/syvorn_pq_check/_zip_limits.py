@@ -27,7 +27,7 @@ class BoundedZipInput:
         if self.checking_directory and size > self.max_bytes:
             raise ZipMetadataLimit
         data = self.handle.read(size)
-        if self.checking_directory and data.startswith(b"PK\x01\x02"):
+        if self.checking_directory and len(data) >= 46 and data.startswith(b"PK\x01\x02"):
             offset = count = 0
             while offset < len(data):
                 if offset + 46 > len(data) or not data.startswith(b"PK\x01\x02", offset):
