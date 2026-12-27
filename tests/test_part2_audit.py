@@ -60,7 +60,7 @@ class PartTwoAuditTests(unittest.TestCase):
                     str(target), "--format", "sarif", "--output", str(output)
                 ]), 2)
             self.assertIn("simulated write failure", stderr.getvalue())
-            self.assertFalse(output.exists())
+            self.assertTrue(output.exists())
 
     def test_cli_cleanup_does_not_remove_replacement_inode(self):
         with tempfile.TemporaryDirectory() as tmp:

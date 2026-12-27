@@ -49,7 +49,7 @@ or, when no checks failed, an incomplete scan or unknown checks with
    (documentation-only multisig/timelock/verifier mentions are `unknown`, not pass)
 6. Declared upgrade timelock of at least 24 hours, only when an upgrade
    surface exists (no proxy = not applicable)
-7. Formal CycloneDX/SPDX inventory presence (basic structural checks)
+7. Formal CycloneDX/SPDX inventory presence (schema-aligned structural validation)
 8. Declared post-quantum / crypto-agility plan
 9. Embedded instruction risk in repository text
 10. Raw-looking key material in versioned files (values redacted; `.env` not read)
