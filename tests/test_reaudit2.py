@@ -26,6 +26,21 @@ class Reaudit2Tests(unittest.TestCase):
     def test_reassigned_wait_is_unknown(self):
         code = "contract P { function upgradeTo(address a) external {} } contract T is TimelockController { uint WAIT = 2 days; function f() external { WAIT = 0; } uint minDelay = WAIT; }"
         self.assertEqual(status("T.sol", code, "timelock_24h"), "unknown")
+    def test_constructor_local_shadow_same_line_is_not_state_delay(self):
+        proxy = "contract P { function upgradeTo(address a) external {} } "
+        cases = {
+            # State assigned in the constructor on the declaration line: pass.
+            "contract T is TimelockController { uint minDelay; constructor() { minDelay = 2 days; } }": "pass",
+            # Local shadow in the constructor: state stays uninitialized.
+            "contract T is TimelockController { uint minDelay; constructor() { uint minDelay = 2 days; } }": "unknown",
+            # Parameter shadow assigned in the constructor: not state evidence.
+            "contract T is TimelockController { uint minDelay; constructor(uint minDelay) { minDelay = 2 days; } }": "unknown",
+            # Local shadow does not override a verified state delay.
+            "contract T is TimelockController { uint minDelay = 2 days; constructor() { uint minDelay = 1 hours; } }": "pass",
+        }
+        for code, expected in cases.items():
+            with self.subTest(code=code):
+                self.assertEqual(status("T.sol", proxy + code, "timelock_24h"), expected)
     def test_many_constructors_stay_fast(self):
         code = "contract P { function upgradeTo(address a) external {} } contract T is TimelockController { " + (chr(10).join(["TimelockController(WAIT, p, e, a);"] * 4000)) + "uint minDelay = 2 days; }"
         start = time.monotonic()

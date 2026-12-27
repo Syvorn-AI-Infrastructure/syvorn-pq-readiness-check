@@ -992,7 +992,8 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
                             name, expression = assignment.groups()
                             window = segment[max(0, assignment.start() - 40):assignment.start()]
                             local_decl = depth > 0 and bool(re.search(r"\b(?:u?int\d*|var)\s+$", window))
-                            if depth > 0 and (local_decl or name in local_names):
+                            local_assignment = depth > 0 and (local_decl or name in local_names)
+                            if local_assignment:
                                 local_names.add(name)
                                 local_counts[name] = local_counts.get(name, 0) + 1
                                 local_values.setdefault(name, set()).add(_delay_value(expression))
@@ -1000,11 +1001,18 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
                                 assignment_counts[name] = assignment_counts.get(name, 0) + 1
                             if depth == 0:
                                 assignments.setdefault(name, set()).add(_delay_value(expression))
-                            if is_delay(name) and (depth == 0 or name in declared or name in delayed_names):
+                            # A local/parameter shadow assignment is not evidence
+                            # for the state variable it shadows, even when the
+                            # state declaration and constructor share a line.
+                            if not local_assignment and is_delay(name) and (
+                                    depth == 0 or name in declared or name in delayed_names):
                                 delayed_names.add(name)
                                 candidates.append((expression, number, line, local_state(expression)))
                         declarations = _DELAY_DECLARATION.findall(segment)
-                        if depth == 0 and not re.search(r"\b(?:function|constructor|modifier)\b", segment):
+                        if depth == 0:
+                            # Contract-scope declarations are state variables
+                            # even when a constructor/function header follows
+                            # them in the same segment/line.
                             uninitialized.update(declarations)
                         else:
                             local_names.update(declarations)

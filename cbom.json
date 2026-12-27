@@ -32,7 +32,7 @@
       "properties": [
         {
           "name": "syvorn:denominator",
-          "value": "8/8 verified checks passed"
+          "value": "provenance not recorded; not a validation result"
         }
       ]
     }
@@ -40,7 +40,7 @@
   "properties": [
     {
       "name": "syvorn:denominator",
-      "value": "8/8 verified checks passed"
+      "value": "provenance not recorded; not a validation result"
     }
   ]
 }

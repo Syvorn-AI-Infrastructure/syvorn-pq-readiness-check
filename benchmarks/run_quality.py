@@ -5,6 +5,12 @@ Synthetic, labeled, public-style repositories only. This measures regression
 quality of the deterministic scanner; it is NOT real-world accuracy and must
 never be quoted as audit precision. No network, no publication.
 
+Provenance: every run records its origin, dataset construction, seeds,
+denominators, UTC run date, source revision (null when the tree is dirty or
+Git provenance is unavailable) and limits in the "provenance" block of
+benchmarks/quality-results.json. A number without that block has no recorded
+provenance and must not be quoted.
+
 Gates (all must be >= 90%):
   - labeled benchmark verdict accuracy (per-check statuses)
   - fuzz invariant pass rate
@@ -616,6 +622,43 @@ def source_revision() -> str | None:
     return None
 
 
+def build_provenance(revision, run_date, bench, fz, cov, unit) -> dict:
+    """Origin, dataset, denominators, date, revision and limits for a run."""
+    return {
+        "origin": "benchmarks/run_quality.py in this repository; generated locally, no network",
+        "run_date_utc": run_date,
+        "source_revision": revision,
+        "source_revision_note": (
+            "tested Git revision" if revision else
+            "null: source tree dirty or Git provenance unavailable; "
+            "do not attribute these numbers to a named revision"),
+        "benchmark_dataset": {
+            "kind": "labeled synthetic public-style repositories constructed in code",
+            "systematic_cases": 96,
+            "systematic_construction": (
+                "first 96 of the full combinatorial product over the 10 checks, "
+                "shuffled with random.Random(20261226); expected statuses follow construction"),
+            "adversarial_cases": bench["cases"] - 96,
+            "adversarial_construction": "hand-written labeled cases in adversarial_cases()",
+            "cases": bench["cases"],
+            "verdict_denominator": bench["verdicts"],
+            "checks_per_case": len(CHECKS),
+        },
+        "fuzz_dataset": {
+            "kind": "synthetic invariant fuzz plus hostile archive/directory cases",
+            "seed": 42,
+            "iterations_denominator": fz["iterations"],
+        },
+        "unit_tests": {"denominator": unit["tests_ran"],
+                       "origin": "python3 -m unittest discover -s tests"},
+        "coverage": {"denominator_executable_lines": cov["executable_lines"],
+                     "scope": "scanner.py, cli.py, _fileio.py, _zip_limits.py statement lines"},
+        "limits": ("Synthetic/regression evidence only. Not real-world accuracy, "
+                   "not audit precision, not a security guarantee. Real-repo "
+                   "validation numbers live in docs/ with their own denominators "
+                   "and reviewer limits; never quote a synthetic rate as 100% accuracy."),
+    }
+
 def main() -> int:
     revision = source_revision()
     run_date = datetime.now(timezone.utc).date().isoformat()
@@ -629,7 +672,9 @@ def main() -> int:
         "unit_pass_rate": unit["pass_rate"],
         "line_coverage": cov["line_coverage"],
     }
+    provenance = build_provenance(revision, run_date, bench, fz, cov, unit)
     result = {"tool": "SYVORN PQ Readiness Check", "synthetic_only": True,
+              "provenance": provenance,
               "source_revision": revision, "run_date_utc": run_date,
               "benchmark": bench, "fuzz": fz, "coverage": cov, "unit": unit,
               "gates": gates, "gate_threshold": 0.90,

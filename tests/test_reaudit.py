@@ -205,3 +205,17 @@ class ReauditTests(unittest.TestCase):
             self.assertIsNone(quality.source_revision())
         with patch.object(quality.subprocess, "check_output", side_effect=["", "a" * 40 + "\n"]):
             self.assertEqual(quality.source_revision(), "a" * 40)
+        provenance = quality.build_provenance(
+            None, "2026-12-27",
+            {"cases": 135, "verdicts": 1350},
+            {"iterations": 2005},
+            {"executable_lines": 760},
+            {"tests_ran": 100},
+        )
+        self.assertIsNone(provenance["source_revision"])
+        self.assertIn("do not attribute", provenance["source_revision_note"])
+        self.assertEqual(provenance["benchmark_dataset"]["systematic_cases"], 96)
+        self.assertEqual(provenance["benchmark_dataset"]["adversarial_cases"], 39)
+        self.assertEqual(provenance["benchmark_dataset"]["verdict_denominator"], 1350)
+        self.assertEqual(provenance["fuzz_dataset"]["seed"], 42)
+        self.assertIn("Not real-world accuracy", provenance["limits"])

@@ -160,13 +160,22 @@ See `docs/methodology.md` for semantics and limits of each check.
 ## Quality evidence (honest denominators)
 
 - Labeled synthetic benchmark, fuzz invariants, unit tests and statement
-  coverage are gated at 90% in `benchmarks/run_quality.py`. Synthetic
-  results are regression evidence, not real-world accuracy.
+  coverage are gated at 90% in `benchmarks/run_quality.py`. Each run writes
+  a `provenance` block to `benchmarks/quality-results.json`: origin, dataset
+  construction (96 systematic synthetic cases shuffled with seed 20261226
+  plus hand-written adversarial cases), verdict/fuzz/test/coverage
+  denominators, UTC run date, source revision (null when the tree is dirty
+  or Git provenance is unavailable) and limits. Synthetic results are
+  regression evidence, not real-world accuracy; a number without that block
+  has no recorded provenance and must not be quoted.
 - Fresh validation of the exact v0.2.2 scanner on 5 previously unused
   public repositories, labels recorded before scanning, one reviewer:
   50/50 labeled verdicts matched, of which 26 were verified pass/fail,
   18 `unknown` and 6 `not applicable`. That is not a "100% accuracy"
-  claim; a second blind labeler has not yet reviewed it.
+  claim; a second blind labeler has not yet reviewed it. Origin: internal
+  validation recorded 2026-12-26; per-repository denominators for the later
+  3-repository batch are in `docs/fresh-validation-2026-12-26.md`
+  (20/22 pre-registered expectations, one reviewer).
 
 ## Contributing
 

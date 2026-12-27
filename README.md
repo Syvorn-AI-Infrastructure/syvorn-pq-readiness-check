@@ -100,10 +100,14 @@ gated at 90%. Synthetic results are regression evidence, not real-world
 
 <!-- coderabbit-ai-generated-section:v1:99dbacbe3ba4f796e30212ca025103b75ee36657b00869af8549738f68fa0141 -->
 
-accuracy; see `benchmarks/quality-results.json` after a run. The report records
-the UTC run date and the tested Git revision when the source tree is clean.
-For changes that are not committed, or when Git provenance is unavailable,
-the revision field is null.
+accuracy; see `benchmarks/quality-results.json` after a run. Its
+`provenance` block records the origin, dataset construction (96 systematic
+synthetic cases shuffled with seed 20261226 plus hand-written adversarial
+cases), verdict/fuzz/test/coverage denominators, UTC run date, tested Git
+revision when the source tree is clean, and limits. For changes that are not
+committed, or when Git provenance is unavailable, the revision field is null
+and the numbers must not be attributed to a named revision. A benchmark
+number without that provenance block has no recorded provenance.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
