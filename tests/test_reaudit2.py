@@ -27,7 +27,7 @@ class Reaudit2Tests(unittest.TestCase):
         code = "contract P { function upgradeTo(address a) external {} } contract T is TimelockController { uint WAIT = 2 days; function f() external { WAIT = 0; } uint minDelay = WAIT; }"
         self.assertEqual(status("T.sol", code, "timelock_24h"), "unknown")
     def test_many_constructors_stay_fast(self):
-        code = "contract P { function upgradeTo(address a) external {} } contract T is TimelockController { " + "TimelockController(WAIT, p, e, a); " * 4000 + "uint minDelay = 2 days; }"
+        code = "contract P { function upgradeTo(address a) external {} } contract T is TimelockController { " + (chr(10).join(["TimelockController(WAIT, p, e, a);"] * 4000)) + "uint minDelay = 2 days; }"
         start = time.monotonic()
         status("T.sol", code, "timelock_24h")
         self.assertLess(time.monotonic() - start, 5)

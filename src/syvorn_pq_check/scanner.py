@@ -1277,7 +1277,11 @@ def _valid_spdx(d):
 
 
 def _cdx_has_crypto_inventory(data: dict) -> bool:
-    if not _valid_cyclonedx(data): return False
+    try:
+        valid = _valid_cyclonedx(data)
+    except RecursionError:
+        return False
+    if not valid: return False
     spec_version, components = data.get("specVersion"), data.get("components")
     revision = data.get("version", 1)
     return (
@@ -1291,7 +1295,11 @@ def _cdx_has_crypto_inventory(data: dict) -> bool:
 
 
 def _spdx_has_crypto_inventory(data: dict) -> bool:
-    if not _valid_spdx(data): return False
+    try:
+        valid = _valid_spdx(data)
+    except RecursionError:
+        return False
+    if not valid: return False
     creation, packages = data.get("creationInfo"), data.get("packages")
     return (
         data.get("spdxVersion") in ("SPDX-2.2", "SPDX-2.3")
