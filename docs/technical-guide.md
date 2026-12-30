@@ -61,8 +61,17 @@ syvorn-pq-check path/to/repo --format cbom --output cbom.json
 syvorn-pq-check path/to/repo --fail-on-unknown
 ```
 
-Exit codes: `0` no failed check; `1` at least one failed check; `2` input
-error, or unknown checks when `--fail-on-unknown` is set.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:613dbd956aac3717cfa1237c556851b1e528b23801a4a94e3040b38cc58b5d02 -->
+
+Exit codes: `0` for a complete scan with no failed checks and no unknown
+checks when `--fail-on-unknown` is set; `1` for any failed check, even if the
+scan is incomplete or has unknown checks; `2` for an input or output error,
+or, when no checks failed, an incomplete scan or unknown checks with
+`--fail-on-unknown` set.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Outputs
 
@@ -73,18 +82,34 @@ error, or unknown checks when `--fail-on-unknown` is set.
 
 ## GitHub Action / CI integration
 
-This repository is a composite action. In a workflow:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a31c9410f627e0388dfb0694ee34b6c973e30935c7550c575d4951cc897ce579 -->
+
+This repository is a composite action. Check out the repository before
+running the scan. For example, in a job on `ubuntu-latest`:
 
 ```yaml
-- uses: Syvorn-AI-Infrastructure/syvorn-pq-readiness-check@v0.2.3
-  with:
-    path: .
-    fail-on-unknown: "false"
+steps:
+  - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+    with:
+      persist-credentials: false
+  - uses: Syvorn-AI-Infrastructure/syvorn-pq-readiness-check@v0.2.3
+    with:
+      path: .
+      fail-on-unknown: "false"
 ```
 
-Inputs pass through environment variables, never shell interpolation, and
-the scanned path is passed after `--`, so a crafted path cannot inject
-commands or options. Pin a tag or commit SHA in production workflows.
+Inputs pass through environment variables, and the scanned path is passed
+after `--`, so a crafted path cannot inject commands or options.
+Pin a tag or commit SHA in production workflows.
+
+The CLI requires descriptor-relative file access and support for
+`O_DIRECTORY`, `O_NOFOLLOW`, and `O_NONBLOCK`. On platforms without them,
+it reports an error and exits with status 2, even for an empty target.
+Use a runner with these features, such as Ubuntu.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Embedding in your protocol or system
 
@@ -125,7 +150,7 @@ is not an audit seal.
 5. Proxy upgrade control with a multisig signal in production code
 6. Declared upgrade timelock of at least 24 hours, only when an upgrade
    surface exists (no proxy = not applicable)
-7. Formal CycloneDX/SPDX inventory presence (structurally validated)
+7. Formal CycloneDX/SPDX inventory presence (schema-aligned structural validation)
 8. Declared post-quantum / crypto-agility plan
 9. Embedded instruction risk in repository text
 10. Raw-looking key material in versioned files (redacted; `.env` not read)
@@ -135,13 +160,22 @@ See `docs/methodology.md` for semantics and limits of each check.
 ## Quality evidence (honest denominators)
 
 - Labeled synthetic benchmark, fuzz invariants, unit tests and statement
-  coverage are gated at 90% in `benchmarks/run_quality.py`. Synthetic
-  results are regression evidence, not real-world accuracy.
+  coverage are gated at 90% in `benchmarks/run_quality.py`. Each run writes
+  a `provenance` block to `benchmarks/quality-results.json`: origin, dataset
+  construction (96 systematic synthetic cases shuffled with seed 20261226
+  plus hand-written adversarial cases), verdict/fuzz/test/coverage
+  denominators, UTC run date, source revision (null when the tree is dirty
+  or Git provenance is unavailable) and limits. Synthetic results are
+  regression evidence, not real-world accuracy; a number without that block
+  has no recorded provenance and must not be quoted.
 - Fresh validation of the exact v0.2.2 scanner on 5 previously unused
   public repositories, labels recorded before scanning, one reviewer:
   50/50 labeled verdicts matched, of which 26 were verified pass/fail,
   18 `unknown` and 6 `not applicable`. That is not a "100% accuracy"
-  claim; a second blind labeler has not yet reviewed it.
+  claim; a second blind labeler has not yet reviewed it. Origin: internal
+  validation recorded 2026-12-26; per-repository denominators for the later
+  3-repository batch are in `docs/fresh-validation-2026-12-26.md`
+  (20/22 pre-registered expectations, one reviewer).
 
 ## Contributing
 

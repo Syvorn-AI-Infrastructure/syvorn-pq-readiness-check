@@ -7,8 +7,9 @@
 
 ## 0.2.2
 
-Pre-publication self-audit blockers fixed (see
-benchmarks/reaudit-v0.2.2.md): empty CycloneDX/SPDX inventories no longer
+Pre-publication self-audit blockers fixed (the cited
+benchmarks/reaudit-v0.2.2.md is not in this repository; that report has no
+recorded provenance here): empty CycloneDX/SPDX inventories no longer
 pass; incomplete scans report proxy/timelock `unknown`, not
 `not_applicable`; oversize non-code files downgrade absence verdicts
 (lockfiles and generated analysis DBs excepted); symlink/hardlink routes
@@ -31,8 +32,10 @@ see CONTRIBUTING.md.
   signature, known dev mnemonics, split-string keys, single-line ABI
   evidence, defensive-text injection false positives.
 - Revalidated on new public repos: 74/80 and a fresh final batch 37/40
-  (92.5% each, hand-labeled, single reviewer). See
-  benchmarks/real-repos-validation-2026-12-26-v2.md.
+  (92.5% each, hand-labeled, single reviewer; recorded 2026-12-26). The
+  cited benchmarks/real-repos-validation-2026-12-26-v2.md is not in this
+  repository, so per-repository denominators have no recorded provenance
+  here; do not quote these rates without that limit.
 
 ## 0.2.0 — hardening release candidate (not yet published)
 
@@ -64,7 +67,9 @@ see CONTRIBUTING.md.
 - GitHub Action inputs pass through environment variables, closing shell
   command injection through a crafted path input.
 - Measured quality gate: labeled synthetic benchmark, fuzz invariants, unit
-  tests and statement coverage, each gated at 90% (`benchmarks/run_quality.py`).
+  tests and statement coverage, each gated at 90% (`benchmarks/run_quality.py`;
+  provenance and denominators are recorded per run in
+  `benchmarks/quality-results.json`).
 
 ## 0.1.0 — private prototype
 

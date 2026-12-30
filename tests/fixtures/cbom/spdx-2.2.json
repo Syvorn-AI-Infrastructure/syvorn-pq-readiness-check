@@ -1,0 +1,24 @@
+{
+  "spdxVersion": "SPDX-2.2",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "dataLicense": "CC0-1.0",
+  "name": "inventory",
+  "documentNamespace": "https://example.test/spdx/inventory",
+  "creationInfo": {
+    "created": "2026-01-01T00:00:00Z",
+    "creators": [
+      "Tool: test"
+    ]
+  },
+  "packages": [
+    {
+      "name": "OpenSSL",
+      "SPDXID": "SPDXRef-OpenSSL",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseDeclared": "NOASSERTION",
+      "licenseConcluded": "NOASSERTION",
+      "copyrightText": "NOASSERTION"
+    }
+  ]
+}

@@ -5,21 +5,31 @@ Synthetic, labeled, public-style repositories only. This measures regression
 quality of the deterministic scanner; it is NOT real-world accuracy and must
 never be quoted as audit precision. No network, no publication.
 
+Provenance: every run records its origin, dataset construction, seeds,
+denominators, UTC run date, source revision (null when the tree is dirty or
+Git provenance is unavailable) and limits in the "provenance" block of
+benchmarks/quality-results.json. A number without that block has no recorded
+provenance and must not be quoted.
+
 Gates (all must be >= 90%):
   - labeled benchmark verdict accuracy (per-check statuses)
   - fuzz invariant pass rate
   - unit test pass rate
-  - line coverage of scanner.py + cli.py during benchmark + CLI exercise
+  - line coverage of scanner.py, cli.py, _fileio.py and _zip_limits.py during benchmark, CLI exercise and unit tests
 """
 from __future__ import annotations
 
+import io
 import itertools
 import json
 import random
+import re
 import subprocess
 import sys
 import tempfile
+import unittest
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,7 +51,8 @@ PRECOMPILE_SOL = "contract Zk { function verify() external pure returns (bool) {
 VERIFIER_SOL = ("interface IVerifier { function isValidSignature(bytes32 h, bytes calldata s) "
                 "external view returns (bytes4); } contract Account { IVerifier public signatureVerifier; }")
 PROXY_SOL = "contract Vault is UUPSUpgradeable { function _authorizeUpgrade(address) internal override {} }"
-VALID_CBOM = json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": [{"type": "cryptographic-asset", "name": "secp256k1"}]})
+VALID_CBOM = (ROOT / "examples/migration-ready/cbom.json").read_text(encoding="utf-8")
+VALID_CBOM_15 = (ROOT / "tests/fixtures/cbom/cyclonedx-1.5.json").read_text(encoding="utf-8")
 
 
 def systematic_cases() -> list[dict]:
@@ -153,9 +164,8 @@ def adversarial_cases() -> list[dict]:
          base(classic_signature="unknown", permit_eip712="unknown",
               classical_precompiles="unknown")),
         ("fake-cbom-text", [clean, SourceFile("notes.json", '{"note": "bomFormat CycloneDX"}')], base()),
-        ("invalid-cbom-json", [clean, SourceFile("cbom.json", '{"bomFormat": "CycloneDX", ')], base()),
-        ("valid-cbom-15", [clean, SourceFile("cbom.json", json.dumps(
-            {"bomFormat": "CycloneDX", "specVersion": "1.5", "components": [{"type": "cryptographic-asset", "name": "ECDSA"}]}))], base(cbom_formal="pass")),
+        ("invalid-cbom-json", [clean, SourceFile("cbom.json", '{"bomFormat": "CycloneDX", ')], base(cbom_formal="unknown")),
+        ("valid-cbom-15", [clean, SourceFile("cbom.json", VALID_CBOM_15)], base(cbom_formal="pass")),
         ("hardhat-test-key", [clean, SourceFile("hardhat.config.ts",
          'const k = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";')], base()),
         ("mnemonic-raw", [clean, SourceFile("config.example",
@@ -195,7 +205,7 @@ def adversarial_cases() -> list[dict]:
          'contract V { bytes32 public k; string public privateKey = "0x' + "f" * 64 + '"; }')],
          base(raw_agent_key="fail")),
         ("spdx-inventory", [clean, SourceFile("sbom.spdx.json", json.dumps(
-            {"spdxVersion": "SPDX-2.3", "packages": [{"name": "fixture", "SPDXID": "SPDXRef-Package-fixture"}]}))], base(cbom_formal="pass")),
+            {"spdxVersion": "SPDX-2.3", "packages": [{"name": "fixture", "SPDXID": "SPDXRef-Package-fixture"}]}))], base(cbom_formal="unknown")),
         ("multisig-2of3", [clean, SourceFile("src/P.sol", PROXY_SOL),
          SourceFile("README.md", "Upgrade admin is a 2-of-3 wallet.")],
          base(proxy_upgrade_multisig="unknown", timelock_24h="fail")),
@@ -217,9 +227,9 @@ def adversarial_cases() -> list[dict]:
          SourceFile("README.md", "We may add ERC-1271 someday.")],
          base(classic_signature="fail", replaceable_verifier="unknown")),
         ("fake-cbom-component", [clean, SourceFile("cbom.json", json.dumps(
-            {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [{"name": "x"}]}))], base()),
+            {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [{"name": "x"}]}))], base(cbom_formal="unknown")),
         ("fake-spdx", [clean, SourceFile("s.json", json.dumps(
-            {"spdxVersion": "SPDX-", "packages": [{"name": "x"}]}))], base()),
+            {"spdxVersion": "SPDX-", "packages": [{"name": "x"}]}))], base(cbom_formal="unknown")),
         ("timelock-no-proxy", [clean, SourceFile("src/T.sol",
          "contract T { TimelockController public timelock; uint256 public minDelay = 172800; }")], base()),
         ("json-mnemonic", [clean, SourceFile("a.json",
@@ -232,7 +242,7 @@ def adversarial_cases() -> list[dict]:
         ("variable-delay", [clean, SourceFile("src/P.sol", PROXY_SOL),
          SourceFile("src/T.sol", "contract T { uint256 constant DAYS = 2; TimelockController t; uint256 minDelay = DAYS; }"),
          SourceFile("src/Admin.sol", "contract Admin { function getThreshold() external {} }")],
-         base(proxy_upgrade_multisig="pass", timelock_24h="pass")),
+         base(proxy_upgrade_multisig="pass", timelock_24h="fail")),
     ]
     return [{"name": n, "files": f, "expected": e} for n, f, e in cases]
 
@@ -361,8 +371,10 @@ def fuzz(iterations: int = 2000) -> dict:
 
 
 def coverage() -> dict:
-    targets = {str((ROOT / "src/syvorn_pq_check/scanner.py").resolve()),
-               str((ROOT / "src/syvorn_pq_check/cli.py").resolve())}
+    targets = {
+        str((ROOT / "src/syvorn_pq_check" / name).resolve())
+        for name in ("scanner.py", "cli.py", "_fileio.py", "_zip_limits.py")
+    }
     executable: dict[str, set[int]] = {}
     for path in targets:
         # Statement lines inside functions (coverage.py style): continuation
@@ -394,6 +406,10 @@ def coverage() -> dict:
     try:
         run_benchmark()
         fuzz(60)
+        regressions = unittest.TestLoader().discover(str(ROOT / "tests"))
+        transcript = io.StringIO()
+        if not unittest.TextTestRunner(stream=transcript).run(regressions).wasSuccessful():
+            raise RuntimeError(transcript.getvalue())
         # Loader / redaction / parser branches.
         scan_sources([
             SourceFile("contracts/SafeProxy.sol",
@@ -505,7 +521,6 @@ def coverage() -> dict:
                 return real_stat(self, *a, **kw)
             with mock.patch.object(Path, "stat", flaky_stat):
                 scan_path(repo)
-            import io
             from contextlib import redirect_stderr, redirect_stdout
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 cli.main([str(repo)])
@@ -580,15 +595,83 @@ def unit_tests() -> dict:
                           cwd=ROOT, capture_output=True, text=True)
     tail = (proc.stderr or proc.stdout).strip().splitlines()
     ran = 0
-    for line in tail:
-        if line.startswith("Ran "):
-            ran = int(line.split()[1])
+    for index, line in enumerate(tail):
+        match = re.fullmatch(r"Ran (\d+) tests? in [\d.]+s", line)
+        if match:
+            ran = int(match[1])
+            tail[index] = f"Ran {ran} tests"
     ok = proc.returncode == 0
     return {"tests_ran": ran, "passed": ran if ok else 0,
             "pass_rate": 1.0 if ok else 0.0, "output_tail": tail[-3:]}
 
 
+def source_revision() -> str | None:
+    """Only name a revision when the benchmark runs from that source tree."""
+    try:
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=normal", "--",
+             ".", ":(exclude)benchmarks/quality-results.json"],
+            cwd=ROOT, text=True, stderr=subprocess.DEVNULL,
+        )
+        if not status:
+            return subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, stderr=subprocess.DEVNULL,
+            ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return None
+
+
+def revalidated_revision(revision) -> str | None:
+    """Revision to record, rechecked just before the results are written.
+
+    The tree may have changed while the gate ran; if the clean-tree HEAD
+    no longer matches the revision captured at the start, the numbers
+    must not be attributed to it, so the recorded revision is null.
+    """
+    return revision if source_revision() == revision else None
+
+
+def build_provenance(revision, run_date, bench, fz, cov, unit) -> dict:
+    """Origin, dataset, denominators, date, revision and limits for a run."""
+    return {
+        "origin": "benchmarks/run_quality.py in this repository; generated locally, no network",
+        "run_date_utc": run_date,
+        "source_revision": revision,
+        "source_revision_note": (
+            "tested Git revision" if revision else
+            "null: source tree dirty or Git provenance unavailable; "
+            "do not attribute these numbers to a named revision"),
+        "benchmark_dataset": {
+            "kind": "labeled synthetic public-style repositories constructed in code",
+            "systematic_cases": 96,
+            "systematic_construction": (
+                "first 96 of the full combinatorial product over the 10 checks, "
+                "shuffled with random.Random(20261226); expected statuses follow construction"),
+            "adversarial_cases": bench["cases"] - 96,
+            "adversarial_construction": "hand-written labeled cases in adversarial_cases()",
+            "cases": bench["cases"],
+            "verdict_denominator": bench["verdicts"],
+            "checks_per_case": len(CHECKS),
+        },
+        "fuzz_dataset": {
+            "kind": "synthetic invariant fuzz plus hostile archive/directory cases",
+            "seed": 42,
+            "iterations_denominator": fz["iterations"],
+        },
+        "unit_tests": {"denominator": unit["tests_ran"],
+                       "origin": "python3 -m unittest discover -s tests"},
+        "coverage": {"denominator_executable_lines": cov["executable_lines"],
+                     "scope": "scanner.py, cli.py, _fileio.py, _zip_limits.py statement lines"},
+        "limits": ("Synthetic/regression evidence only. Not real-world accuracy, "
+                   "not audit precision, not a security guarantee. Real-repo "
+                   "validation numbers live in docs/ with their own denominators "
+                   "and reviewer limits; never quote a synthetic rate as 100% accuracy."),
+    }
+
 def main() -> int:
+    revision = source_revision()
+    run_date = datetime.now(timezone.utc).date().isoformat()
     bench = run_benchmark()
     fz = fuzz()
     cov = coverage()
@@ -599,12 +682,23 @@ def main() -> int:
         "unit_pass_rate": unit["pass_rate"],
         "line_coverage": cov["line_coverage"],
     }
+    provenance = build_provenance(revision, run_date, bench, fz, cov, unit)
     result = {"tool": "SYVORN PQ Readiness Check", "synthetic_only": True,
+              "provenance": provenance,
+              "source_revision": revision, "run_date_utc": run_date,
               "benchmark": bench, "fuzz": fz, "coverage": cov, "unit": unit,
               "gates": gates, "gate_threshold": 0.90,
               "all_gates_pass": all(v >= 0.90 for v in gates.values())}
+    # Revalidate the clean tree and HEAD immediately before writing: a
+    # change during the run voids attribution to the starting revision.
+    checked = revalidated_revision(revision)
+    if checked != revision:
+        revision = checked
+        result["source_revision"] = None
+        result["provenance"] = build_provenance(
+            None, run_date, bench, fz, cov, unit)
     out = ROOT / "benchmarks" / "quality-results.json"
-    out.write_text(json.dumps(result, indent=2) + "\n")
+    out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(json.dumps({**gates, "benchmark_cases": bench["cases"],
                       "verdicts": bench["verdicts"],
                       "fail_precision": bench["fail_precision"],
