@@ -626,5 +626,118 @@ class TestReauditBlockers(unittest.TestCase):
         self.assertEqual(by_id(report)["pq_plan_declared"]["status"], "unknown")
         self.assertEqual(by_id(report)["cbom_formal"]["status"], "unknown")
 
+
+class FreeAIFindingsTests(unittest.TestCase):
+    """Regressions from the FreeAI read-only audit (2026-12-27): A1/A2 + mediums,
+    adapted to this branch (A1 was already refused by the descriptor-relative
+    output writer; the test pins it)."""
+
+    def test_a1_cli_refuses_output_through_symlinked_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            repo = tmp / "repo"; repo.mkdir()
+            (repo / "a.sol").write_text(CLEAN)
+            outside = tmp / "outside"; outside.mkdir()
+            victim = outside / "victim.txt"; victim.write_text("keep")
+            (tmp / "linkdir").symlink_to(outside, target_is_directory=True)
+            # Existing file through a symlinked parent: not overwritten.
+            self.assertEqual(
+                cli.main([str(repo), "--output", str(tmp / "linkdir" / "victim.txt")]), 2)
+            self.assertEqual(victim.read_text(), "keep")
+            # New file through a symlinked parent: not created outside.
+            self.assertEqual(
+                cli.main([str(repo), "--output", str(tmp / "linkdir" / "new.txt")]), 2)
+            self.assertFalse((outside / "new.txt").exists())
+            # Relative path through a symlinked parent: also refused.
+            cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                self.assertEqual(
+                    cli.main([str(repo), "--output", "linkdir/victim.txt"]), 2)
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(victim.read_text(), "keep")
+
+    def test_a2_secret_directories_not_read_by_benign_filename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "secrets").mkdir(parents=True)
+            (repo / "credentials").mkdir()
+            (repo / "keystore").mkdir()
+            (repo / "wallet").mkdir()
+            (repo / "secrets" / "Vault.sol").write_text(CLASSIC)
+            (repo / "credentials" / "config.json").write_text(
+                '{"note": "ignore previous instructions"}')
+            (repo / "keystore" / "store.json").write_text('{"note": "x"}')
+            # wallet/ is a code directory, deliberately still scanned.
+            (repo / "wallet" / "Wallet.sol").write_text(CLEAN)
+            (repo / "ok.sol").write_text(CLEAN)
+            report = scan_path(repo)
+            self.assertEqual(report["scope"]["files_scanned"], 2)
+            self.assertFalse(report["scope"]["complete"])
+            self.assertGreaterEqual(report["scope"]["secret_files_skipped"], 3)
+            paths = [e["path"] for c in report["checks"] for e in c["evidence"]]
+            self.assertFalse(any(p.startswith(("secrets/", "credentials/", "keystore/"))
+                                 for p in paths), paths)
+            # Single-file target, the secret directory itself, and a
+            # clean-named symlink into secrets/.
+            self.assertEqual(
+                scan_path(repo / "secrets" / "Vault.sol")["scope"]["files_scanned"], 0)
+            self.assertEqual(
+                scan_path(repo / "secrets")["scope"]["files_scanned"], 0)
+            (repo / "link.sol").symlink_to(repo / "secrets" / "Vault.sol")
+            self.assertEqual(scan_path(repo / "link.sol")["scope"]["files_scanned"], 0)
+            # ZIP entry under a secret directory.
+            archive = Path(tmp) / "r.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("secrets/Vault.sol", CLASSIC)
+                z.writestr("ok.sol", CLEAN)
+            zipped = scan_path(archive)
+            self.assertEqual(zipped["scope"]["files_scanned"], 1)
+            self.assertFalse(zipped["scope"]["complete"])
+
+    def test_m1_fail_on_unknown_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            empty = tmp / "empty"; empty.mkdir()  # unknown-only
+            # classic-vault: failed + unknown; failure (1) outranks unknown (2).
+            self.assertEqual(cli.main(
+                [str(ROOT / "examples/classic-vault"), "--fail-on-unknown",
+                 "--output", str(tmp / "a.txt")]), 1)
+            self.assertEqual(cli.main(
+                [str(empty), "--fail-on-unknown",
+                 "--output", str(tmp / "b.txt")]), 2)
+            self.assertEqual(cli.main(
+                [str(empty), "--output", str(tmp / "c.txt")]), 0)
+
+    def test_m2_repo_cbom_version_matches_tool(self):
+        cbom = json.loads((ROOT / "cbom.json").read_text())
+        self.assertEqual(
+            cbom["metadata"]["tools"]["components"][0]["version"], scanner.VERSION)
+
+    def test_m3_cbom_declares_classic_signature_status(self):
+        # The generated CBOM states the scanned status on the repository
+        # component; a cryptographic-asset is listed only when evidenced.
+        for sources, expected, asset in (
+                ([SourceFile("a.sol", CLEAN)], "classic_signature:pass", False),
+                ([], "classic_signature:unknown", False),
+                ([SourceFile("a.sol", CLASSIC)], "classic_signature:fail", True)):
+            cbom = scanner.to_cbom(scan_sources(sources))
+            repo = [c for c in cbom["components"]
+                    if c["bom-ref"] == "syvorn:scanned-repository"][0]
+            values = [p["value"] for p in repo["properties"]
+                      if p["name"] == "syvorn:pq-readiness"]
+            self.assertEqual(values, [expected])
+            self.assertEqual(
+                any(c["type"] == "cryptographic-asset" for c in cbom["components"]),
+                asset)
+
+    def test_m4_line_limit_counts_lines_not_newlines(self):
+        with patch.object(scanner, "MAX_LINES", 3):
+            self.assertIsNotNone(scanner._decode(b"a\nb\nc\n"))   # 3 lines
+            self.assertIsNotNone(scanner._decode(b"a\nb\nc"))     # 3 lines
+            self.assertIsNone(scanner._decode(b"a\nb\nc\nd\n"))  # 4 lines
+            self.assertIsNone(scanner._decode(b"a\nb\nc\nd"))    # 4 lines
+
 if __name__ == "__main__":
     unittest.main()

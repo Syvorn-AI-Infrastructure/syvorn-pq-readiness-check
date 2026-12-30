@@ -61,7 +61,8 @@ def main(argv=None) -> int:
     parser.add_argument("--format", choices=["text", "json", "sarif", "cbom"], default="text")
     parser.add_argument("--output", help="Write output to this file instead of stdout")
     parser.add_argument("--fail-on-unknown", action="store_true",
-                        help="Exit 2 when any check is unknown")
+                        help="Exit 2 when any check is unknown and none failed "
+                             "(a failed check still exits 1)")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
     try:
@@ -89,6 +90,8 @@ def main(argv=None) -> int:
     except (OSError, ValueError) as exc:
         print(f"error: cannot write output: {exc}", file=sys.stderr)
         return 2
+    # Precedence: a failed check (1) outranks incomplete/unknown (2), so CI
+    # can tell "known bad" from "could not verify". Pinned by tests.
     if report["summary"]["failed"]:
         return 1
     if not report["scope"]["complete"]:

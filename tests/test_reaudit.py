@@ -205,6 +205,15 @@ class ReauditTests(unittest.TestCase):
             self.assertIsNone(quality.source_revision())
         with patch.object(quality.subprocess, "check_output", side_effect=["", "a" * 40 + "\n"]):
             self.assertEqual(quality.source_revision(), "a" * 40)
+        # Revalidation before writing: an unchanged clean HEAD keeps its
+        # revision; any change during the run records null instead.
+        with patch.object(quality, "source_revision", return_value="a" * 40):
+            self.assertEqual(quality.revalidated_revision("a" * 40), "a" * 40)
+        with patch.object(quality, "source_revision", return_value=None):
+            self.assertIsNone(quality.revalidated_revision("a" * 40))
+        with patch.object(quality, "source_revision", return_value="b" * 40):
+            self.assertIsNone(quality.revalidated_revision("a" * 40))
+            self.assertIsNone(quality.revalidated_revision(None))
         provenance = quality.build_provenance(
             None, "2026-12-27",
             {"cases": 135, "verdicts": 1350},

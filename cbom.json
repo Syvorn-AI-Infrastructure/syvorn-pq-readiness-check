@@ -8,7 +8,7 @@
         {
           "type": "application",
           "name": "SYVORN PQ Readiness Check",
-          "version": "0.2.2"
+          "version": "0.2.3"
         }
       ]
     }
@@ -17,11 +17,11 @@
     {
       "type": "cryptographic-asset",
       "bom-ref": "syvorn:classical-signature-surface",
-      "name": "secp256k1 / ECDSA signature surface (scanned)",
+      "name": "secp256k1 / ECDSA signature surface (scanned: pass)",
       "properties": [
         {
           "name": "syvorn:pq-readiness",
-          "value": "see checks"
+          "value": "classic_signature:pass"
         }
       ]
     },

@@ -60,6 +60,9 @@ or, when no checks failed, an incomplete scan or unknown checks with
 - No network access and no credentials.
 - Never reads `.env`/credential files (including through a clean-named
   symlink or hardlink), binary files, or dependency/build directories.
+  Files under `secrets/`, `credentials/` or `keystore/` directories are not
+  read, whatever their filename; the skip is reported and absence verdicts
+  downgrade to `unknown`.
   A file symlink is followed only when it resolves inside the scanned root
   to a non-secret file outside skipped directories, and its content is
   scanned once. Skipped/truncated content is declared in the report scope

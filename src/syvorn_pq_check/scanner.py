@@ -52,6 +52,10 @@ SECRET_NAME_RE = re.compile(
     r"(?i)(^|[._-])(credentials?|secrets?|keystore|wallet)(\.|$)|"
     r"\.(pem|key|p12|pfx|keystore)$|^\.env($|\.)"
 )
+# A benign filename under a secrets/credentials directory is still secret
+# material by location: the directory name, not only the filename, decides.
+# "wallet" is deliberately absent here: wallet/ is a common code directory.
+SECRET_DIR_RE = re.compile(r"(?i)^\.?(secrets?|credentials?|keystores?)([._-].*)?$")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07")
 # Assignment of a secret-looking name: redact the whole value, to end of line
@@ -207,6 +211,12 @@ def _safe_path(name: str) -> str:
     return "/".join(parts)[:300] or "."
 
 
+def _has_secret_dir(parts) -> bool:
+    """True when any directory component (all but the filename) is a
+    secrets/credentials/keystore directory."""
+    return any(SECRET_DIR_RE.match(part) for part in tuple(parts)[:-1])
+
+
 def _is_text_name(name: str) -> bool:
     lower = PurePosixPath(name.replace("\\", "/")).name.lower()
     if lower.startswith(".env") and not lower.endswith((".example", ".sample")):
@@ -225,7 +235,10 @@ MAX_LINES = 100_000
 
 
 def _decode(raw: bytes) -> str | None:
-    if b"\x00" in raw[:8192] or raw.count(b"\n") > MAX_LINES:
+    # Count lines, not newlines: a final line without a trailing newline
+    # is still a line, so MAX_LINES means the same with or without it.
+    lines = raw.count(b"\n") + (0 if not raw or raw.endswith(b"\n") else 1)
+    if b"\x00" in raw[:8192] or lines > MAX_LINES:
         return None
     return raw.decode("utf-8", "replace")
 
@@ -302,6 +315,10 @@ def _load_zip(target, result: LoadResult) -> None:
                 continue
             if name.startswith("/") or ".." in parts or re.match(r"^[A-Za-z]:", name):
                 result.skip("unsafe_zip_path")
+                continue
+            if _has_secret_dir(parts):
+                result.secret_files_skipped += 1
+                result.skip("secret_file_not_read")
                 continue
             if not _is_text_name(name):
                 _note_non_text(result, name)
@@ -426,10 +443,17 @@ def _load_dir(target: Path, result: LoadResult) -> None:
                 except (OSError, RuntimeError):
                     inside, is_dir_link, is_file_link = False, False, False
                 if is_dir_link and inside:
+                    if any(SECRET_DIR_RE.match(part) for part in
+                           resolved.relative_to(root_resolved).parts):
+                        # The real path is a secret directory and is not
+                        # descended either; declare the skip.
+                        result.secret_files_skipped += 1
+                        result.skip("secret_file_not_read")
                     continue  # already scanned via its real path
                 resolved_parts = resolved.relative_to(root_resolved).parts if inside else ()
                 if inside and is_file_link and _is_text_name(path.name) \
                         and _is_text_name(resolved.name) \
+                        and not _has_secret_dir(resolved_parts) \
                         and not any(part in SKIP_DIRS for part in resolved_parts):
                     path = resolved
                 else:
@@ -438,7 +462,12 @@ def _load_dir(target: Path, result: LoadResult) -> None:
                         result.skip("symlink_not_followed")
                     continue
             if is_dir:
-                if path.name in SKIP_DIRS:
+                if SECRET_DIR_RE.match(path.name):
+                    # Not read at all; the skip makes absence verdicts
+                    # downgrade to unknown instead of claiming completeness.
+                    result.secret_files_skipped += 1
+                    result.skip("secret_file_not_read")
+                elif path.name in SKIP_DIRS:
                     _note_skipped_dir(result, path.name)
                 else:
                     stack.append(path)
@@ -496,6 +525,14 @@ def load_target(target: Path) -> LoadResult:
         is_zip = target.suffix.lower() == ".zip"
         try:
             resolved = target.resolve(strict=True)
+            # A benign filename under a secrets/credentials directory is
+            # still secret material by location, even when selected directly
+            # or reached through a clean-named symlink.
+            if _has_secret_dir(target.parts) or (
+                    target.is_symlink() and _has_secret_dir(resolved.parts)):
+                result.skip("unsupported_or_secret_file")
+                result.secret_files_skipped += 1
+                return result
             # Check both names before following an explicitly selected file.
             if is_zip:
                 allowed = (resolved.suffix.lower() == ".zip"
@@ -530,6 +567,10 @@ def load_target(target: Path) -> LoadResult:
             result.sources.append(SourceFile(_safe_path(target.name), text))
         return result
     if target.is_dir():
+        if SECRET_DIR_RE.match(target.resolve().name):
+            result.skip("secret_file_not_read")
+            result.secret_files_skipped += 1
+            return result
         _load_dir(target, result)
         return result
     raise FileNotFoundError(f"target does not exist: {target}")
@@ -946,15 +987,31 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
             assignment_counts: dict[str, int] = {}
             constants: set[str] = set()
             uninitialized: set[str] = set()
-            local_names: set[str] = set()
-            local_counts: dict[str, int] = {}
-            local_values: dict = {}
+            # Lexical scope stack: frames[depth] maps a local/parameter name
+            # to [assignment count, values]. Entering a block pushes a frame
+            # and leaving it pops, so a shadow declared inside a block stops
+            # hiding the state variable (or an outer local) after the block,
+            # with the outer count/values restored untouched.
+            frames: list[dict[str, list]] = [{}]
+            pending_params: list[str] = []
+            header_buffer: str | None = None
+
+            def local_binding(name):
+                for frame in reversed(frames[1:]):
+                    if name in frame:
+                        return frame[name]
+                return None
 
             def local_state(expression):
                 name = expression.strip()
                 if not re.fullmatch(r"[A-Za-z_]\w*", name):
                     return None
-                return (name in local_names, local_counts.get(name, 0), frozenset(local_values.get(name, ())))
+                binding = local_binding(name)
+                if binding is not None:
+                    return (True, binding[0], frozenset(binding[1]))
+                if name in pending_params:
+                    return (True, 0, frozenset())
+                return (False, 0, frozenset())
             delayed_names: set[str] = set()
             declared: set[str] = set()
             candidates: list[tuple[str, int, str, object]] = []
@@ -977,61 +1034,132 @@ def _parse_delays(sources: list[SourceFile]) -> tuple[list[tuple[int, Evidence]]
             for number, line in enumerate(body.splitlines(), bisect_right(newlines, start - 1) + 1):
                 if len(line) > 20_000:
                     uncertain = True
-                    depth += line.count("{") - line.count("}")
+                    depth = max(0, depth + line.count("{") - line.count("}"))
+                    frames = frames[:depth + 1] + [{}] * (depth + 1 - len(frames))
+                    pending_params = []
+                    header_buffer = None
                     continue
-                segments = re.split(r"([{}])", line)
-                for segment in segments:
-                    if segment == "{":
-                        depth += 1
-                    elif segment == "}":
-                        depth -= 1
-                        if depth == 0:
-                            local_names.clear(); local_counts.clear(); local_values.clear()
-                    else:
-                        for assignment in _ASSIGNMENT.finditer(segment):
-                            name, expression = assignment.groups()
-                            window = segment[max(0, assignment.start() - 40):assignment.start()]
-                            local_decl = depth > 0 and bool(re.search(r"\b(?:u?int\d*|var)\s+$", window))
-                            local_assignment = depth > 0 and (local_decl or name in local_names)
-                            if local_assignment:
-                                local_names.add(name)
-                                local_counts[name] = local_counts.get(name, 0) + 1
-                                local_values.setdefault(name, set()).add(_delay_value(expression))
-                            else:
-                                assignment_counts[name] = assignment_counts.get(name, 0) + 1
-                            if depth == 0:
-                                assignments.setdefault(name, set()).add(_delay_value(expression))
-                            # A local/parameter shadow assignment is not evidence
-                            # for the state variable it shadows, even when the
-                            # state declaration and constructor share a line.
-                            if not local_assignment and is_delay(name) and (
-                                    depth == 0 or name in declared or name in delayed_names):
-                                delayed_names.add(name)
-                                candidates.append((expression, number, line, local_state(expression)))
-                        declarations = _DELAY_DECLARATION.findall(segment)
-                        if depth == 0:
-                            # Contract-scope declarations are state variables
-                            # even when a constructor/function header follows
-                            # them in the same segment/line.
-                            uninitialized.update(declarations)
-                        else:
-                            local_names.update(declarations)
-                        if depth == 0 and re.search(r"\b(?:function|constructor|modifier)\b", segment):
-                            params = segment[segment.find("(") + 1:segment.rfind(")")] if "(" in segment else ""
-                            local_names.update(re.findall(r"\b(?:u?int\d*|address|bool|bytes\d*|string)\s+(?:memory\s+|calldata\s+)?([A-Za-z_]\w*)", params))
-                        if depth == 0:
-                            constants.update(_CONSTANT_DECLARATION.findall(segment))
-                            declared.update(name for name in declarations if is_delay(name))
+                # Constructor arguments are read from the whole line, but a
+                # candidate must snapshot the locals in scope at its own
+                # position: a parameter shadow is still active when the call
+                # and the closing brace share a line, and a local declared
+                # earlier in the same segment already shadows.
                 delimiters = [m.start() for m in re.finditer(r"[;{}]", line)]
                 commas = [m.start() for m in re.finditer(r",", line)]
-                for constructor in _TIMELOCK_CONSTRUCTION.finditer(line):
-                    first, separator = _first_argument(line, constructor.end(), delimiters, commas)
-                    # Single-argument casts and calls with a complex first
-                    # argument are not verified constructor delays.
-                    if separator:
-                        candidates.append((first, number, line, local_state(first)))
-                    elif constructor[1] or ")" not in first:
-                        uncertain = True
+                pos = 0
+                parts = []
+                for brace in re.finditer(r"[{}]", line):
+                    parts.append((line[pos:brace.start()], pos, brace[0]))
+                    pos = brace.end()
+                parts.append((line[pos:], pos, ""))
+                for segment, offset, brace in parts:
+                    if segment:
+                        if depth == 0 and header_buffer is not None:
+                            header_buffer += segment
+                            if ")" in segment:
+                                params = header_buffer[header_buffer.find("(") + 1:
+                                                       header_buffer.rfind(")")]
+                                pending_params = re.findall(
+                                    r"\b(?:u?int\d*|address|bool|bytes\d*|string)\s+"
+                                    r"(?:payable\s+)?(?:memory\s+|calldata\s+)?([A-Za-z_]\w*)",
+                                    params)
+                                header_buffer = None
+                        events = []
+                        for match in _ASSIGNMENT.finditer(segment):
+                            events.append((match.start(), 0, "assign", match))
+                        for match in _DELAY_DECLARATION.finditer(segment):
+                            events.append((match.start(), 1, "declare", match))
+                        for match in _TIMELOCK_CONSTRUCTION.finditer(segment):
+                            events.append((match.start(), 2, "construct", match))
+                        if depth == 0:
+                            for match in re.finditer(
+                                    r"\b(?:function|constructor|modifier)\b", segment):
+                                events.append((match.start(), 3, "header", match))
+                            for match in _CONSTANT_DECLARATION.finditer(segment):
+                                events.append((match.start(), 4, "constant", match))
+                        for _, _, kind, match in sorted(events):
+                            if kind == "assign":
+                                name, expression = match.groups()
+                                window = segment[max(0, match.start() - 40):match.start()]
+                                local_decl = depth > 0 and bool(
+                                    re.search(r"\b(?:u?int\d*|var)\s+$", window))
+                                binding = None if local_decl or depth == 0 \
+                                    else local_binding(name)
+                                if local_decl:
+                                    frames[depth][name] = [1, {_delay_value(expression)}]
+                                elif binding is not None:
+                                    binding[0] += 1
+                                    binding[1].add(_delay_value(expression))
+                                else:
+                                    assignment_counts[name] = \
+                                        assignment_counts.get(name, 0) + 1
+                                    if depth == 0:
+                                        assignments.setdefault(name, set()).add(
+                                            _delay_value(expression))
+                                # A local/parameter shadow assignment is not
+                                # evidence for the state variable it shadows,
+                                # even when the declaration and the assignment
+                                # share a segment.
+                                if not local_decl and binding is None and is_delay(name) and (
+                                        depth == 0 or name in declared
+                                        or name in delayed_names):
+                                    delayed_names.add(name)
+                                    candidates.append(
+                                        (expression, number, line, local_state(expression)))
+                            elif kind == "declare":
+                                name = match[1]
+                                if depth == 0:
+                                    # Contract-scope declarations are state
+                                    # variables even when a constructor or
+                                    # function header follows them in the
+                                    # same segment/line.
+                                    uninitialized.add(name)
+                                    if is_delay(name):
+                                        declared.add(name)
+                                elif name not in frames[depth]:
+                                    frames[depth][name] = [0, set()]
+                            elif kind == "construct":
+                                first, separator = _first_argument(
+                                    line, offset + match.end(), delimiters, commas)
+                                # Single-argument casts and calls with a
+                                # complex first argument are not verified
+                                # constructor delays.
+                                if separator:
+                                    candidates.append(
+                                        (first, number, line, local_state(first)))
+                                elif match[1] or ")" not in first:
+                                    uncertain = True
+                            elif kind == "header":
+                                text = segment[match.start():]
+                                if "(" in text and ")" not in text[text.find("("):]:
+                                    header_buffer = text
+                                    pending_params = []
+                                elif "(" in text:
+                                    params = text[text.find("(") + 1:text.rfind(")")]
+                                    pending_params = re.findall(
+                                        r"\b(?:u?int\d*|address|bool|bytes\d*|string)\s+"
+                                        r"(?:payable\s+)?(?:memory\s+|calldata\s+)?"
+                                        r"([A-Za-z_]\w*)", params)
+                                    if ";" in text[text.rfind(")") + 1:]:
+                                        # Declaration without a body: its
+                                        # parameters shadow nothing.
+                                        pending_params = []
+                            else:  # constant
+                                constants.add(match[1])
+                    if brace == "{":
+                        depth += 1
+                        frames.append({})
+                        if pending_params:
+                            for name in pending_params:
+                                frames[depth].setdefault(name, [0, set()])
+                            pending_params = []
+                    elif brace == "}":
+                        if depth > 0:
+                            depth -= 1
+                            frames.pop()
+                        if depth == 0:
+                            pending_params = []
+                            header_buffer = None
             uncertain |= bool(declared.difference(delayed_names))
             for expression, number, line, local in candidates:
                 value = _delay_value(expression)
@@ -1146,6 +1274,10 @@ def _valid_timestamp(value) -> bool:
 
 def _vstr(v):
     return isinstance(v,str) and bool(v.strip())
+def _venum(v,allowed):
+    # JSON enums can arrive as lists/objects; `v in {...}` would raise
+    # TypeError on unhashable values instead of rejecting the inventory.
+    return isinstance(v,str) and v in allowed
 def _vint(v):
     return isinstance(v,int) and not isinstance(v,bool)
 def _vlist(v,item):
@@ -1158,7 +1290,7 @@ def _vprops(v):
     return _vlist(v,lambda x:_vkeys(x,{"name","value"},{"name"}) and _vstr(x["name"]) and ("value" not in x or isinstance(x["value"],str)))
 def _vhashes(v):
     algs={"MD5","SHA-1","SHA-256","SHA-384","SHA-512","SHA3-256","SHA3-384","SHA3-512","BLAKE2b-256","BLAKE2b-384","BLAKE2b-512","BLAKE3","MD6","SHA224","SHA3-224","SHA-512/224","SHA-512/256"}
-    return _vlist(v,lambda x:_vkeys(x,{"alg","content"},{"alg","content"}) and x["alg"] in algs and _vstr(x["content"]) and all(c in "0123456789abcdefABCDEF" for c in x["content"]))
+    return _vlist(v,lambda x:_vkeys(x,{"alg","content"},{"alg","content"}) and _venum(x["alg"],algs) and _vstr(x["content"]) and all(c in "0123456789abcdefABCDEF" for c in x["content"]))
 def _vcontact(v):
     return _vkeys(v,{"name","email","phone"}) and all(_vstr(x) for x in v.values())
 def _vorg(v):
@@ -1166,34 +1298,34 @@ def _vorg(v):
 def _vlicenses(v):
     def one(x):
         if _vkeys(x,{"expression","acknowledgement"},{"expression"}):
-            return _vstr(x["expression"]) and x.get("acknowledgement","declared") in {"declared","concluded"}
-        return _vkeys(x,{"license","acknowledgement"},{"license"}) and x.get("acknowledgement","declared") in {"declared","concluded"} and _vkeys(x["license"],{"bom-ref","id","name","text","url","properties","acknowledgement"}) and ("id" in x["license"] or "name" in x["license"]) and all(_vstr(y) for k,y in x["license"].items() if k not in {"text","properties"}) and ("text" not in x["license"] or (_vkeys(x["license"]["text"],{"content","content-type","encoding"},{"content"}) and _vstr(x["license"]["text"]["content"]))) and ("properties" not in x["license"] or _vprops(x["license"]["properties"]))
+            return _vstr(x["expression"]) and _venum(x.get("acknowledgement","declared"),{"declared","concluded"})
+        return _vkeys(x,{"license","acknowledgement"},{"license"}) and _venum(x.get("acknowledgement","declared"),{"declared","concluded"}) and _vkeys(x["license"],{"bom-ref","id","name","text","url","properties","acknowledgement"}) and ("id" in x["license"] or "name" in x["license"]) and all(_vstr(y) for k,y in x["license"].items() if k not in {"text","properties"}) and ("text" not in x["license"] or (_vkeys(x["license"]["text"],{"content","content-type","encoding"},{"content"}) and _vstr(x["license"]["text"]["content"]))) and ("properties" not in x["license"] or _vprops(x["license"]["properties"]))
     return _vlist(v,one)
 def _vextrefs(v):
     types={"vcs","issue-tracker","website","advisories","bom","mailing-list","social","chat","documentation","support","source-distribution","distribution","distribution-intake","license","build-meta","build-system","release-notes","security-contact","model-card","log","configuration","evidence","formulation","attestation","threat-model","adversary-model","risk-assessment","vulnerability-assertion","exploitability-statement","pentest-report","static-analysis-report","dynamic-analysis-report","runtime-analysis-report","component-analysis-report","maturity-report","certification-report","codified-infrastructure","quality-metrics","poam","electronic-signature","digital-signature","rfc-9116","other"}
-    return _vlist(v,lambda x:_vkeys(x,{"type","url","comment","hashes"},{"type","url"}) and x["type"] in types and _vstr(x["url"]) and ("comment" not in x or isinstance(x["comment"],str)) and ("hashes" not in x or _vhashes(x["hashes"])))
+    return _vlist(v,lambda x:_vkeys(x,{"type","url","comment","hashes"},{"type","url"}) and _venum(x["type"],types) and _vstr(x["url"]) and ("comment" not in x or isinstance(x["comment"],str)) and ("hashes" not in x or _vhashes(x["hashes"])))
 def _vcrypto(v):
     if not _vkeys(v,{"assetType","algorithmProperties","certificateProperties","protocolProperties","relatedCryptoMaterialProperties","oid"},{"assetType"}): return False
-    if v["assetType"] not in {"algorithm","certificate","protocol","related-crypto-material"}: return False
+    if not _venum(v["assetType"],{"algorithm","certificate","protocol","related-crypto-material"}): return False
     if "oid" in v and not _vstr(v["oid"]): return False
     a=v.get("algorithmProperties")
-    if a is not None and not (_vkeys(a,{"primitive","parameterSetIdentifier","executionEnvironment","implementationPlatform","certificationLevel","mode","padding","cryptoFunctions","classicalSecurityLevel","nistQuantumSecurityLevel"}) and a.get("primitive","other") in {"drbg","mac","block-cipher","stream-cipher","signature","hash","pke","xof","kdf","key-agree","kem","ae","combiner","other","unknown"} and all(k not in a or _vstr(a[k]) for k in ("parameterSetIdentifier","executionEnvironment","implementationPlatform","mode","padding")) and ("certificationLevel" not in a or _vlist(a["certificationLevel"],_vstr)) and ("cryptoFunctions" not in a or _vlist(a["cryptoFunctions"],_vstr)) and ("classicalSecurityLevel" not in a or _vint(a["classicalSecurityLevel"])) and ("nistQuantumSecurityLevel" not in a or (_vint(a["nistQuantumSecurityLevel"]) and 0<=a["nistQuantumSecurityLevel"]<=6))): return False
+    if a is not None and not (_vkeys(a,{"primitive","parameterSetIdentifier","executionEnvironment","implementationPlatform","certificationLevel","mode","padding","cryptoFunctions","classicalSecurityLevel","nistQuantumSecurityLevel"}) and _venum(a.get("primitive","other"),{"drbg","mac","block-cipher","stream-cipher","signature","hash","pke","xof","kdf","key-agree","kem","ae","combiner","other","unknown"}) and all(k not in a or _vstr(a[k]) for k in ("parameterSetIdentifier","executionEnvironment","implementationPlatform","mode","padding")) and ("certificationLevel" not in a or _vlist(a["certificationLevel"],_vstr)) and ("cryptoFunctions" not in a or _vlist(a["cryptoFunctions"],_vstr)) and ("classicalSecurityLevel" not in a or _vint(a["classicalSecurityLevel"])) and ("nistQuantumSecurityLevel" not in a or (_vint(a["nistQuantumSecurityLevel"]) and 0<=a["nistQuantumSecurityLevel"]<=6))): return False
     c=v.get("certificateProperties")
     if c is not None and not (_vkeys(c,{"subjectName","issuerName","notValidBefore","notValidAfter","signatureAlgorithmRef","subjectPublicKeyRef","certificateFormat","certificateExtension","serialNumber","fingerprint"}) and all(k not in c or _vstr(c[k]) for k in c if k not in {"notValidBefore","notValidAfter"}) and all(k not in c or _vtime(c[k]) for k in ("notValidBefore","notValidAfter"))): return False
     p=v.get("protocolProperties")
-    if p is not None and not (_vkeys(p,{"type","version","cipherSuites","ikev2TransformTypes"}) and p.get("type","other") in {"tls","ssh","ipsec","ike","sstp","wpa","other","unknown"} and ("version" not in p or _vstr(p["version"])) and ("cipherSuites" not in p or _vlist(p["cipherSuites"],lambda x:_vkeys(x,{"name","algorithms","identifiers"},{"name"}) and _vstr(x["name"]) and ("algorithms" not in x or _vlist(x["algorithms"],_vstr)) and ("identifiers" not in x or _vlist(x["identifiers"],_vstr))))): return False
+    if p is not None and not (_vkeys(p,{"type","version","cipherSuites","ikev2TransformTypes"}) and _venum(p.get("type","other"),{"tls","ssh","ipsec","ike","sstp","wpa","other","unknown"}) and ("version" not in p or _vstr(p["version"])) and ("cipherSuites" not in p or _vlist(p["cipherSuites"],lambda x:_vkeys(x,{"name","algorithms","identifiers"},{"name"}) and _vstr(x["name"]) and ("algorithms" not in x or _vlist(x["algorithms"],_vstr)) and ("identifiers" not in x or _vlist(x["identifiers"],_vstr))))): return False
     r=v.get("relatedCryptoMaterialProperties")
-    if r is not None and not (_vkeys(r,{"type","id","state","algorithmRef","creationDate","activationDate","updateDate","expirationDate","value","size","format","securedBy"}) and r.get("type","other") in {"private-key","public-key","secret-key","key","ciphertext","signature","digest","initialization-vector","nonce","salt","shared-secret","tag","additional-data","password","credential","token","seed","other","unknown"} and all(k not in r or _vstr(r[k]) for k in ("id","state","algorithmRef","value","format")) and ("size" not in r or _vint(r["size"])) and all(k not in r or _vtime(r[k]) for k in ("creationDate","activationDate","updateDate","expirationDate"))): return False
+    if r is not None and not (_vkeys(r,{"type","id","state","algorithmRef","creationDate","activationDate","updateDate","expirationDate","value","size","format","securedBy"}) and _venum(r.get("type","other"),{"private-key","public-key","secret-key","key","ciphertext","signature","digest","initialization-vector","nonce","salt","shared-secret","tag","additional-data","password","credential","token","seed","other","unknown"}) and all(k not in r or _vstr(r[k]) for k in ("id","state","algorithmRef","value","format")) and ("size" not in r or _vint(r["size"])) and all(k not in r or _vtime(r[k]) for k in ("creationDate","activationDate","updateDate","expirationDate"))): return False
     return True
 def _vcomponent(v,version):
     types={"application","framework","library","container","platform","operating-system","device","device-driver","firmware","file","archive","machine-learning-model","data","cryptographic-asset","hardware","service"}
     if version=="1.5": types-={"cryptographic-asset","hardware","service"}
     keys={"type","bom-ref","supplier","manufacturer","author","publisher","group","name","version","description","scope","hashes","licenses","copyright","cpe","purl","swid","modified","pedigree","externalReferences","components","evidence","releaseNotes","properties","tags","cryptoProperties","omniborId","swhid"}
-    if not _vkeys(v,keys,{"type","name"}) or v["type"] not in types or not _vstr(v["name"]): return False
+    if not _vkeys(v,keys,{"type","name"}) or not _venum(v["type"],types) or not _vstr(v["name"]): return False
     if v["type"]=="cryptographic-asset" and version=="1.5": return False
     for k in ("bom-ref","author","publisher","group","version","description","copyright","cpe","purl"):
         if k in v and not isinstance(v[k],str): return False
-    if "scope" in v and v["scope"] not in {"required","optional","excluded"}: return False
+    if "scope" in v and not _venum(v["scope"],{"required","optional","excluded"}): return False
     if "modified" in v and not isinstance(v["modified"],bool): return False
     if "supplier" in v and not _vorg(v["supplier"]): return False
     if "manufacturer" in v and not _vorg(v["manufacturer"]): return False
@@ -1206,10 +1338,17 @@ def _vcomponent(v,version):
     if "cryptoProperties" in v and not _vcrypto(v["cryptoProperties"]): return False
     return True
 def _valid_cyclonedx(d):
+    if not isinstance(d,dict): return False
     version=d.get("specVersion")
-    top={"bomFormat","specVersion","serialNumber","version","metadata","components","services","externalReferences","dependencies","compositions","vulnerabilities","annotations","formulation","properties","signature"}
-    if version in {"1.6","1.7"}: top|={"evidence","declarations","definitions","citations"}
-    if not _vkeys(d,top,{"bomFormat","specVersion"}) or d["bomFormat"]!="CycloneDX" or version not in {"1.5","1.6","1.7"}: return False
+    top={"$schema","bomFormat","specVersion","serialNumber","version","metadata","components","services","externalReferences","dependencies","compositions","vulnerabilities","annotations","formulation","properties","signature"}
+    if _venum(version,{"1.6","1.7"}): top|={"evidence","declarations","definitions","citations"}
+    if not _vkeys(d,top,{"bomFormat","specVersion"}) or d["bomFormat"]!="CycloneDX" or not _venum(version,{"1.5","1.6","1.7"}): return False
+    if "$schema" in d:
+        # $schema is a string in every supported version; in 1.5 it is
+        # pinned to the official schema URL, so any other value is not a
+        # 1.5 inventory. Absence is fine in all versions.
+        if not _vstr(d["$schema"]): return False
+        if version=="1.5" and d["$schema"]!="http://cyclonedx.org/schema/bom-1.5.schema.json": return False
     if "serialNumber" in d:
         s=d["serialNumber"]
         if not _vstr(s) or not s.startswith("urn:uuid:"): return False
@@ -1228,7 +1367,7 @@ def _valid_cyclonedx(d):
         if "manufacturer" in m and not _vorg(m["manufacturer"]): return False
         if "licenses" in m and not _vlicenses(m["licenses"]): return False
         if "properties" in m and not _vprops(m["properties"]): return False
-        if "lifecycles" in m and not _vlist(m["lifecycles"],lambda x:_vkeys(x,{"phase","name","description"}) and ("phase" not in x or x["phase"] in {"design","pre-build","build","post-build","operations","discovery","decommission"}) and all(k not in x or _vstr(x[k]) for k in ("name","description"))): return False
+        if "lifecycles" in m and not _vlist(m["lifecycles"],lambda x:_vkeys(x,{"phase","name","description"}) and ("phase" not in x or _venum(x["phase"],{"design","pre-build","build","post-build","operations","discovery","decommission"})) and all(k not in x or _vstr(x[k]) for k in ("name","description"))): return False
         if "tools" in m:
             t=m["tools"]
             if isinstance(t,dict):
@@ -1241,17 +1380,18 @@ def _valid_cyclonedx(d):
     if "externalReferences" in d and not _vextrefs(d["externalReferences"]): return False
     if "dependencies" in d and not _vlist(d["dependencies"],lambda x:_vkeys(x,{"ref","dependsOn","provides"},{"ref"}) and _vstr(x["ref"]) and ("dependsOn" not in x or _vlist(x["dependsOn"],_vstr)) and ("provides" not in x or _vlist(x["provides"],_vstr))): return False
     if "properties" in d and not _vprops(d["properties"]): return False
-    if "compositions" in d and not _vlist(d["compositions"],lambda x:_vkeys(x,{"bom-ref","aggregate","assemblies","dependencies","vulnerabilities","signature","properties"},{"aggregate"}) and x["aggregate"] in {"complete","incomplete","incomplete_first_party_only","incomplete_third_party_only","unknown","not_specified"} and all(k not in x or _vlist(x[k],_vstr) for k in ("assemblies","dependencies","vulnerabilities")) and ("properties" not in x or _vprops(x["properties"]))): return False
+    if "compositions" in d and not _vlist(d["compositions"],lambda x:_vkeys(x,{"bom-ref","aggregate","assemblies","dependencies","vulnerabilities","signature","properties"},{"aggregate"}) and _venum(x["aggregate"],{"complete","incomplete","incomplete_first_party_only","incomplete_third_party_only","unknown","not_specified"}) and all(k not in x or _vlist(x[k],_vstr) for k in ("assemblies","dependencies","vulnerabilities")) and ("properties" not in x or _vprops(x["properties"]))): return False
     if "vulnerabilities" in d and not _vlist(d["vulnerabilities"],lambda x:_vkeys(x,{"bom-ref","id","source","references","ratings","cwes","description","detail","recommendation","workaround","proofOfConcept","advisories","created","published","updated","rejected","credits","tools","analysis","affects","properties"}) and all(k not in x or isinstance(x[k],str) for k in ("bom-ref","id","description","detail","recommendation","workaround")) and ("cwes" not in x or _vlist(x["cwes"],_vint)) and all(k not in x or _vtime(x[k]) for k in ("created","published","updated","rejected")) and ("properties" not in x or _vprops(x["properties"]))): return False
     if "annotations" in d and not _vlist(d["annotations"],lambda x:_vkeys(x,{"bom-ref","subjects","annotator","timestamp","annotationType","text","signature"},{"subjects","annotator","timestamp","annotationType","text"}) and _vlist(x["subjects"],_vstr) and _vtime(x["timestamp"]) and _vstr(x["text"])) : return False
     return True
 def _vchecksum(v):
     algs={"SHA1","SHA224","SHA256","SHA384","SHA512","SHA3-256","SHA3-384","SHA3-512","BLAKE2b-256","BLAKE2b-384","BLAKE2b-512","BLAKE3","MD2","MD4","MD5","MD6","ADLER32"}
-    return _vlist(v,lambda x:_vkeys(x,{"algorithm","checksumValue"},{"algorithm","checksumValue"}) and x["algorithm"] in algs and _vstr(x["checksumValue"]) and all(c in "0123456789abcdefABCDEF" for c in x["checksumValue"]))
+    return _vlist(v,lambda x:_vkeys(x,{"algorithm","checksumValue"},{"algorithm","checksumValue"}) and _venum(x["algorithm"],algs) and _vstr(x["checksumValue"]) and all(c in "0123456789abcdefABCDEF" for c in x["checksumValue"]))
 def _valid_spdx(d):
+    if not isinstance(d,dict): return False
     top={"spdxVersion","dataLicense","SPDXID","name","documentNamespace","creationInfo","externalDocumentRefs","comment","documentDescribes","packages","files","snippets","relationships","hasExtractedLicensingInfos","annotations"}
     if not _vkeys(d,top,{"spdxVersion","dataLicense","SPDXID","name","documentNamespace","creationInfo"}): return False
-    if d["spdxVersion"] not in {"SPDX-2.2","SPDX-2.3"} or d["dataLicense"]!="CC0-1.0" or d["SPDXID"]!="SPDXRef-DOCUMENT": return False
+    if not _venum(d["spdxVersion"],{"SPDX-2.2","SPDX-2.3"}) or d["dataLicense"]!="CC0-1.0" or d["SPDXID"]!="SPDXRef-DOCUMENT": return False
     if not _vstr(d["name"]) or not _vstr(d["documentNamespace"]) or "#" in d["documentNamespace"]: return False
     c=d["creationInfo"]
     if not _vkeys(c,{"created","creators","licenseListVersion","comment"},{"created","creators"}) or not _vtime(c["created"]) or not _vlist(c["creators"],lambda x:_vstr(x) and x.split(":",1)[0] in {"Tool","Organization","Person"}): return False
@@ -1259,28 +1399,31 @@ def _valid_spdx(d):
     if "comment" in d and not isinstance(d["comment"],str): return False
     if "documentDescribes" in d and not _vlist(d["documentDescribes"],_vstr): return False
     if "externalDocumentRefs" in d and not _vlist(d["externalDocumentRefs"],lambda x:_vkeys(x,{"externalDocumentId","spdxDocument","checksum"},{"externalDocumentId","spdxDocument","checksum"}) and _vstr(x["externalDocumentId"]) and _vstr(x["spdxDocument"]) and _vchecksum([x["checksum"]])): return False
-    pk={"name","SPDXID","versionInfo","fileName","supplier","originator","downloadLocation","filesAnalyzed","verificationCode","checksums","homepage","sourceInfo","licenseConcluded","licenseDeclared","licenseInfoFromFiles","copyrightText","summary","description","comment","externalRefs","attributionTexts","primaryPurpose","builtDate","releaseDate","validUntilDate","annotations","hasFiles"}
+    pk={"name","SPDXID","versionInfo","fileName","packageFileName","supplier","originator","downloadLocation","filesAnalyzed","verificationCode","packageVerificationCode","checksums","homepage","sourceInfo","licenseConcluded","licenseDeclared","licenseInfoFromFiles","copyrightText","summary","description","comment","externalRefs","attributionTexts","primaryPurpose","primaryPackagePurpose","builtDate","releaseDate","validUntilDate","annotations","hasFiles"}
     def pkg(x):
         if not _vkeys(x,pk,{"name","SPDXID","downloadLocation"}): return False
         if not _vstr(x["name"]) or not _vstr(x["SPDXID"]) or not x["SPDXID"].startswith("SPDXRef-"): return False
         if not _vstr(x["downloadLocation"]): return False
-        for k in ("versionInfo","fileName","supplier","originator","homepage","sourceInfo","licenseConcluded","licenseDeclared","copyrightText","summary","description","comment"):
+        for k in ("versionInfo","fileName","packageFileName","supplier","originator","homepage","sourceInfo","licenseConcluded","licenseDeclared","copyrightText","summary","description","comment"):
             if k in x and not isinstance(x[k],str): return False
         if "filesAnalyzed" in x and not isinstance(x["filesAnalyzed"],bool): return False
         if "checksums" in x and not _vchecksum(x["checksums"]): return False
-        if "verificationCode" in x and not (_vkeys(x["verificationCode"],{"packageVerificationCodeValue","packageVerificationCodeExcludedFiles"},{"packageVerificationCodeValue"}) and _vstr(x["verificationCode"]["packageVerificationCodeValue"]) and len(x["verificationCode"]["packageVerificationCodeValue"])==40): return False
-        if "externalRefs" in x and not _vlist(x["externalRefs"],lambda y:_vkeys(y,{"referenceCategory","referenceType","referenceLocator","comment"},{"referenceCategory","referenceType","referenceLocator"}) and y["referenceCategory"] in {"SECURITY","PACKAGE-MANAGER","PERSISTENT-ID","OTHER"} and _vstr(y["referenceType"]) and _vstr(y["referenceLocator"]) and ("comment" not in y or isinstance(y["comment"],str))): return False
-        if "primaryPurpose" in x and x["primaryPurpose"] not in {"APPLICATION","FRAMEWORK","LIBRARY","CONTAINER","PLATFORM","OPERATING-SYSTEM","DEVICE","FIRMWARE","SOURCE","ARCHIVE","FILE","INSTALL","OTHER"}: return False
+        for k in ("verificationCode","packageVerificationCode"):
+            if k in x and not (_vkeys(x[k],{"packageVerificationCodeValue","packageVerificationCodeExcludedFiles"},{"packageVerificationCodeValue"}) and _vstr(x[k]["packageVerificationCodeValue"]) and len(x[k]["packageVerificationCodeValue"])==40 and ("packageVerificationCodeExcludedFiles" not in x[k] or _vlist(x[k]["packageVerificationCodeExcludedFiles"],_vstr))): return False
+        if "externalRefs" in x and not _vlist(x["externalRefs"],lambda y:_vkeys(y,{"referenceCategory","referenceType","referenceLocator","comment"},{"referenceCategory","referenceType","referenceLocator"}) and _venum(y["referenceCategory"],{"SECURITY","PACKAGE-MANAGER","PERSISTENT-ID","OTHER"}) and _vstr(y["referenceType"]) and _vstr(y["referenceLocator"]) and ("comment" not in y or isinstance(y["comment"],str))): return False
+        # Official SPDX purpose enum: OPERATING_SYSTEM, and no PLATFORM.
+        for k in ("primaryPurpose","primaryPackagePurpose"):
+            if k in x and not _venum(x[k],{"APPLICATION","FRAMEWORK","LIBRARY","CONTAINER","OPERATING_SYSTEM","DEVICE","FIRMWARE","SOURCE","ARCHIVE","FILE","INSTALL","OTHER"}): return False
         if "attributionTexts" in x and not _vlist(x["attributionTexts"],lambda y:isinstance(y,str)): return False
         if "hasFiles" in x and not _vlist(x["hasFiles"],_vstr): return False
         return all(k not in x or _vtime(x[k]) for k in ("builtDate","releaseDate","validUntilDate"))
     if "packages" in d and not _vlist(d["packages"],pkg): return False
-    if "files" in d and not _vlist(d["files"],lambda x:_vkeys(x,{"fileName","SPDXID","checksums","licenseConcluded","licenseInfoInFiles","copyrightText","fileTypes","comment","noticeText","attributionTexts","annotations"},{"fileName","SPDXID","checksums"}) and _vstr(x["fileName"]) and _vstr(x["SPDXID"]) and x["SPDXID"].startswith("SPDXRef-") and _vchecksum(x["checksums"]) and all(k not in x or isinstance(x[k],str) for k in ("licenseConcluded","copyrightText","comment","noticeText")) and ("fileTypes" not in x or _vlist(x["fileTypes"],lambda y:y in {"SOURCE","BINARY","ARCHIVE","APPLICATION","AUDIO","IMAGE","TEXT","VIDEO","DOCUMENTATION","SPDX","OTHER"}))): return False
+    if "files" in d and not _vlist(d["files"],lambda x:_vkeys(x,{"fileName","SPDXID","checksums","licenseConcluded","licenseInfoInFiles","copyrightText","fileTypes","comment","noticeText","attributionTexts","annotations"},{"fileName","SPDXID","checksums"}) and _vstr(x["fileName"]) and _vstr(x["SPDXID"]) and x["SPDXID"].startswith("SPDXRef-") and _vchecksum(x["checksums"]) and all(k not in x or isinstance(x[k],str) for k in ("licenseConcluded","copyrightText","comment","noticeText")) and ("fileTypes" not in x or _vlist(x["fileTypes"],lambda y:_venum(y,{"SOURCE","BINARY","ARCHIVE","APPLICATION","AUDIO","IMAGE","TEXT","VIDEO","DOCUMENTATION","SPDX","OTHER"})))): return False
     rel={"DESCRIBES","DESCRIBED_BY","CONTAINS","CONTAINED_BY","DEPENDS_ON","DEPENDENCY_OF","DEPENDENCY_MANIFEST_OF","BUILD_DEPENDENCY_OF","DEV_DEPENDENCY_OF","OPTIONAL_DEPENDENCY_OF","PROVIDED_DEPENDENCY_OF","TEST_DEPENDENCY_OF","RUNTIME_DEPENDENCY_OF","EXAMPLE_OF","GENERATES","GENERATED_FROM","ANCESTOR_OF","DESCENDANT_OF","VARIANT_OF","DISTRIBUTION_ARTIFACT","PATCH_FOR","PATCH_APPLIED","COPY_OF","FILE_ADDED","FILE_DELETED","FILE_MODIFIED","EXPANDED_FROM_ARCHIVE","DYNAMIC_LINK","STATIC_LINK","DATA_FILE_OF","TEST_CASE_OF","BUILD_TOOL_OF","DEV_TOOL_OF","TEST_OF","TEST_TOOL_OF","DOCUMENTATION","OPTIONAL_COMPONENT_OF","METAFILE_OF","PACKAGE_OF","AMENDS","PREREQUISITE_FOR","HAS_PREREQUISITE","REQUIREMENT_FOR","SPECIFICATION_FOR","OTHER","RELATIONSHIP","EVIDENCE_FOR"}
-    if "relationships" in d and not _vlist(d["relationships"],lambda x:_vkeys(x,{"spdxElementId","relationshipType","relatedSpdxElement","comment"},{"spdxElementId","relationshipType","relatedSpdxElement"}) and _vstr(x["spdxElementId"]) and x["relationshipType"] in rel and _vstr(x["relatedSpdxElement"]) and ("comment" not in x or isinstance(x["comment"],str))): return False
+    if "relationships" in d and not _vlist(d["relationships"],lambda x:_vkeys(x,{"spdxElementId","relationshipType","relatedSpdxElement","comment"},{"spdxElementId","relationshipType","relatedSpdxElement"}) and _vstr(x["spdxElementId"]) and _venum(x["relationshipType"],rel) and _vstr(x["relatedSpdxElement"]) and ("comment" not in x or isinstance(x["comment"],str))): return False
     if "hasExtractedLicensingInfos" in d and not _vlist(d["hasExtractedLicensingInfos"],lambda x:_vkeys(x,{"licenseId","extractedText","name","comment","seeAlsos"},{"licenseId","extractedText"}) and _vstr(x["licenseId"]) and _vstr(x["extractedText"]) and all(k not in x or isinstance(x[k],str) for k in ("name","comment")) and ("seeAlsos" not in x or _vlist(x["seeAlsos"],_vstr))): return False
     if "snippets" in d and not _vlist(d["snippets"],lambda x:_vkeys(x,{"SPDXID","snippetFromFile","ranges","licenseConcluded","licenseInfoInSnippets","copyrightText","comment","name","attributionTexts"},{"SPDXID","snippetFromFile","ranges"}) and _vstr(x["SPDXID"]) and _vstr(x["snippetFromFile"]) and _vlist(x["ranges"],lambda y:_vkeys(y,{"startPointer","endPointer"},{"startPointer","endPointer"}))): return False
-    if "annotations" in d and not _vlist(d["annotations"],lambda x:_vkeys(x,{"annotationType","annotator","annotationDate","comment"},{"annotationType","annotator","annotationDate","comment"}) and x["annotationType"] in {"REVIEW","OTHER"} and _vstr(x["annotator"]) and _vtime(x["annotationDate"]) and isinstance(x["comment"],str)): return False
+    if "annotations" in d and not _vlist(d["annotations"],lambda x:_vkeys(x,{"annotationType","annotator","annotationDate","comment"},{"annotationType","annotator","annotationDate","comment"}) and _venum(x["annotationType"],{"REVIEW","OTHER"}) and _vstr(x["annotator"]) and _vtime(x["annotationDate"]) and isinstance(x["comment"],str)): return False
     return True
 
 
@@ -1342,7 +1485,6 @@ def scan_sources(sources: list[SourceFile], load: LoadResult | None = None) -> d
     incomplete = bool(load and load.incomplete)
     prod = [s for s in sources if not s.is_fixture]
     prod_code = [s for s in prod if s.is_code]
-    contracts = [s for s in prod if s.is_contract]
     solidity = [s for s in sources if s.lower.endswith(".sol") and not s.is_fixture]
 
     def absence(ok: bool) -> str:
@@ -1701,12 +1843,20 @@ def to_sarif(report: dict) -> dict:
 
 
 def to_cbom(report: dict) -> dict:
+    # State what the scan found on the classical-signature surface without
+    # declaring a secp256k1 asset that was not evidenced: only a failed
+    # check below adds a cryptographic-asset component.
+    classic_status = next(
+        (c["status"] for c in report["checks"] if c["id"] == "classic_signature"),
+        "unknown")
     components = [{
         "type": "application",
         "bom-ref": "syvorn:scanned-repository",
         "name": "scanned-repository",
         "properties": [{"name": "syvorn:denominator",
-                        "value": report["summary"]["denominator"]}],
+                        "value": report["summary"]["denominator"]},
+                       {"name": "syvorn:pq-readiness",
+                        "value": f"classic_signature:{classic_status}"}],
     }]
     for check in report["checks"]:
         if check["id"] in {"classic_signature", "permit_eip712", "classical_precompiles"} \

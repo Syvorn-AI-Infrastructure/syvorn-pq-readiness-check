@@ -622,6 +622,16 @@ def source_revision() -> str | None:
     return None
 
 
+def revalidated_revision(revision) -> str | None:
+    """Revision to record, rechecked just before the results are written.
+
+    The tree may have changed while the gate ran; if the clean-tree HEAD
+    no longer matches the revision captured at the start, the numbers
+    must not be attributed to it, so the recorded revision is null.
+    """
+    return revision if source_revision() == revision else None
+
+
 def build_provenance(revision, run_date, bench, fz, cov, unit) -> dict:
     """Origin, dataset, denominators, date, revision and limits for a run."""
     return {
@@ -679,6 +689,14 @@ def main() -> int:
               "benchmark": bench, "fuzz": fz, "coverage": cov, "unit": unit,
               "gates": gates, "gate_threshold": 0.90,
               "all_gates_pass": all(v >= 0.90 for v in gates.values())}
+    # Revalidate the clean tree and HEAD immediately before writing: a
+    # change during the run voids attribution to the starting revision.
+    checked = revalidated_revision(revision)
+    if checked != revision:
+        revision = checked
+        result["source_revision"] = None
+        result["provenance"] = build_provenance(
+            None, run_date, bench, fz, cov, unit)
     out = ROOT / "benchmarks" / "quality-results.json"
     out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     print(json.dumps({**gates, "benchmark_cases": bench["cases"],
